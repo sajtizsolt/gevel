@@ -2,7 +2,11 @@
 
 `gevel` is a PostgreSQL extension for inspecting and visualizing index internal structures (GiST, GIN, SP-GiST, B-Tree, and BRIN).
 
-This is a fork of the [original](http://www.sigaev.ru/git/gitweb.cgi?p=gevel.git;a=summary) *gevel* implementation by *Teodor Sigaev*, modernized to support PostgreSQL 12–18.
+This is a fork of the [original](http://www.sigaev.ru/git/gitweb.cgi?p=gevel.git;a=summary) *gevel* implementation by *Teodor Sigaev*, modernized for currently maintained PostgreSQL versions.
+
+## Supported PostgreSQL Versions
+
+Only the currently maintained PostgreSQL versions (**15, 16, 17, and 18**) are supported, with a focus on the latest release (**18**). Compatibility code for earlier PostgreSQL versions may still exist in the codebase, but it is unmaintained and untested.
 
 ## Quick Start (Docker)
 
