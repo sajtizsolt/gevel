@@ -251,6 +251,22 @@ VACUUM test_spgist_redir;
 SELECT count(*) >= 0 AS spgist_redir_ok FROM spgist_print('idx_test_spgist_redir')
   AS t(tid tid, allthesame bool, node int, level int, tid_pointer tid, prefix point, label int, leaf point);
 
+-- SP-GiST inet index inspection
+CREATE TABLE test_spgist_inet (ip inet);
+INSERT INTO test_spgist_inet VALUES ('192.168.1.1'), ('10.0.0.1'), ('172.16.0.1');
+CREATE INDEX idx_test_spgist_inet ON test_spgist_inet USING spgist (ip);
+SELECT count(*) = 3 AS spgist_inet_ok
+FROM spgist_print('idx_test_spgist_inet')
+  AS t(tid tid, allthesame bool, node int, level int, tid_pointer tid, prefix inet, label int4, leaf inet);
+DROP TABLE test_spgist_inet;
+
+-- Parallel safety & volatility: all gevel functions must be VOLATILE PARALLEL RESTRICTED
+SELECT bool_and(p.provolatile = 'v' AND p.proparallel = 'r') AS all_volatile_parallel_restricted
+FROM pg_proc p
+JOIN pg_depend d ON d.objid = p.oid AND d.classid = 'pg_proc'::regclass
+JOIN pg_extension e ON e.oid = d.refobjid AND d.refclassid = 'pg_extension'::regclass
+WHERE e.extname = 'gevel';
+
 -- Privilege checks: non-superuser must be denied at SQL and C levels
 CREATE ROLE gevel_unpriv NOSUPERUSER;
 DO $$

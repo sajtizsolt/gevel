@@ -99,15 +99,6 @@ safe_index_datum(Datum val, Form_pg_attribute att)
 	return datumCopy(val, att->attbyval, att->attlen);
 }
 
-static char
-*t2c(text* in) {
-	char *out=palloc(VARSIZE(in));
-
-	memcpy(out, VARDATA(in), VARSIZE(in)-VARHDRSZ);
-	out[ VARSIZE(in)-VARHDRSZ ] ='\0';
-	return out;
-}
-
 typedef struct {
 	int maxlevel;
 	text	*txt;
@@ -347,7 +338,7 @@ Datum	gist_tree(PG_FUNCTION_ARGS);
 Datum
 gist_tree(PG_FUNCTION_ARGS) {
 	text	*name=PG_GETARG_TEXT_P(0);
-	char *relname=t2c(name);
+	char *relname = text_to_cstring(name);
 	RangeVar   *relvar;
 	Relation		index;
 	List	   *relname_list;
@@ -469,7 +460,7 @@ Datum	gist_stat(PG_FUNCTION_ARGS);
 Datum
 gist_stat(PG_FUNCTION_ARGS) {
 	text	*name=PG_GETARG_TEXT_P(0);
-	char *relname=t2c(name);
+	char *relname = text_to_cstring(name);
 	RangeVar   *relvar;
 	Relation		index;
 	List	   *relname_list;
@@ -611,7 +602,7 @@ static void
 setup_firstcall(FuncCallContext  *funcctx, text *name) {
 	MemoryContext	 oldcontext;
 	TypeStorage	 *st;
-	char *relname=t2c(name);
+	char *relname = text_to_cstring(name);
 	TupleDesc			tupdesc;
 	char			attname[NAMEDATALEN];
 	int i;
@@ -993,7 +984,7 @@ static void
 gin_setup_firstcall(FuncCallContext  *funcctx, text *name, int attnum) {
 	MemoryContext	 oldcontext;
 	GinStatState	 *st;
-	char *relname=t2c(name);
+	char *relname = text_to_cstring(name);
 	TupleDesc			tupdesc;
 	MemoryContextCallback *cb;
 
@@ -1288,9 +1279,10 @@ gin_count_estimate(PG_FUNCTION_ARGS) {
 	index = gin_index_open(relvar);
 
 	if (!index->rd_index->indisvalid) {
+		char *idxname = pstrdup(RelationGetRelationName(index));
 		gin_index_close(index);
 		PG_FREE_IF_COPY(name, 0);
-		elog(ERROR, "index \"%s\" is not valid", RelationGetRelationName(index));
+		elog(ERROR, "index \"%s\" is not valid", idxname);
 	}
 
 	if ( index->rd_opcintype[0] != TSVECTOROID ) {
@@ -1583,8 +1575,12 @@ safe_spgist_datum(Datum val, SpGistTypeDesc *typedesc)
 
 static void
 pushSPGistPrint(FuncCallContext *funcctx, SPGistPrint *prst, ItemPointer ip, int level) {
-	MemoryContext	oldcontext;
+	BlockNumber				blkno = ItemPointerGetBlockNumber(ip);
+	MemoryContext			oldcontext;
 	SPGistPrintStackElem	*e;
+
+	if (!BlockNumberIsValid(blkno) || blkno >= RelationGetNumberOfBlocks(prst->index))
+		return;
 
 	oldcontext = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
 
@@ -1595,6 +1591,21 @@ pushSPGistPrint(FuncCallContext *funcctx, SPGistPrint *prst, ItemPointer ip, int
 	prst->stack = lcons(e, prst->stack);
 
 	MemoryContextSwitchTo(oldcontext);
+}
+
+static void
+spgist_push_next_root_leaf(FuncCallContext *funcctx, SPGistPrint *prst,
+						   Page page, BlockNumber blkno,
+						   OffsetNumber offset, int level)
+{
+	if (SpGistBlockIsRoot(blkno) && SpGistPageIsLeaf(page) &&
+		offset < PageGetMaxOffsetNumber(page))
+	{
+		ItemPointerData next_ipd;
+
+		ItemPointerSet(&next_ipd, blkno, offset + 1);
+		pushSPGistPrint(funcctx, prst, &next_ipd, level);
+	}
 }
 
 static void
@@ -1780,6 +1791,7 @@ next:
 		if (dtuple->tupstate == SPGIST_REDIRECT) {
 			ItemPointerData redir_ipd = ((SpGistDeadTuple)dtuple)->pointer;
 			int level = s->level;
+			spgist_push_next_root_leaf(funcctx, prst, page, blkno, offset, level);
 			UnlockReleaseBuffer(buffer);
 			pfree(s);
 			pushSPGistPrint(funcctx, prst, &redir_ipd, level);
@@ -1787,32 +1799,22 @@ next:
 		}
 
 		if (dtuple->tupstate != SPGIST_LIVE) {
-			if (SpGistBlockIsRoot(blkno) && SpGistPageIsLeaf(page) &&
-				offset < PageGetMaxOffsetNumber(page)) {
-				ItemPointerData next_ipd;
-				ItemPointerSet(&next_ipd, blkno, offset + 1);
-				pushSPGistPrint(funcctx, prst, &next_ipd, s->level);
-			}
+			spgist_push_next_root_leaf(funcctx, prst, page, blkno, offset, s->level);
 			UnlockReleaseBuffer(buffer);
 			pfree(s);
 			goto next;
 		}
 
 		if (SpGistPageIsLeaf(page)) {
-			OffsetNumber max = PageGetMaxOffsetNumber(page);
 			SpGistLeafTuple	leafTuple;
 
-			if (SpGistBlockIsRoot(blkno) && offset < max) {
-				ItemPointerData next_ipd;
-				ItemPointerSet(&next_ipd, blkno, offset + 1);
-				pushSPGistPrint(funcctx, prst, &next_ipd, s->level);
-			}
+			spgist_push_next_root_leaf(funcctx, prst, page, blkno, offset, s->level);
 
 			leafTuple = (SpGistLeafTuple)dtuple;
 
 			if (!SpGistBlockIsRoot(blkno)) {
 				OffsetNumber nextOffset = SGLT_GET_NEXTOFFSET(leafTuple);
-				if (nextOffset != InvalidOffsetNumber && nextOffset <= max) {
+				if (nextOffset != InvalidOffsetNumber && nextOffset <= PageGetMaxOffsetNumber(page)) {
 					ItemPointerData next_ipd;
 					ItemPointerSet(&next_ipd, blkno, nextOffset);
 					pushSPGistPrint(funcctx, prst, &next_ipd, s->level);
@@ -1832,7 +1834,7 @@ next:
 			prst->nulls[4] = ISNULL;
 			prst->nulls[5] = ISNULL;
 			prst->nulls[6] = ISNULL;
-			if (SpGistPageStoresNulls(page)) {
+			if (SpGistPageStoresNulls(page) || prst->state.attLeafType.type == VOIDOID) {
 				prst->dvalues[7] = (Datum) 0;
 				prst->nulls[7] = ISNULL;
 			} else {
@@ -2828,14 +2830,13 @@ brin_stat(PG_FUNCTION_ARGS)
 	BlockNumber pagesPerRange;
 	BrinRevmap *revmap;
 	Relation heapRel;
-	BrinDesc *bdesc;
 	Oid indexOid, heapOid;
 
 	Buffer buf;
 
 	uint32 numRevmapPages=0;
 	uint32 numTuples = 0;
-	uint32 numEmptyPages = 0;
+	uint32 numUnsummarizedRanges = 0;
 	uint32 numRegularPages = 0;
 	uint64 freeSpace = 0;
 	uint64 usedSpace = 0;
@@ -2895,7 +2896,6 @@ brin_stat(PG_FUNCTION_ARGS)
 	startBlk = 0;
 
 	buf = InvalidBuffer;
-	bdesc = brin_build_desc(index);
 
 	/* Scan the revmap for tuple counts, unsummarized ranges, and used space */
 	for (; startBlk < heapNumBlocks; )
@@ -2913,12 +2913,11 @@ brin_stat(PG_FUNCTION_ARGS)
 		if (tup)
 		{
 			numTuples++;
-			usedSpace += MAXALIGN((tupSize > 0) ? tupSize : sizeof(BrinMemTuple) +
-					sizeof(BrinValues) * bdesc->bd_tupdesc->natts);
+			usedSpace += MAXALIGN(tupSize);
 		}
 		else
-			/* If the revmap page points to void */
-			numEmptyPages++;
+			/* Unsummarized heap page range */
+			numUnsummarizedRanges++;
 
 		if (BufferIsValid(buf))
 		{
@@ -2935,18 +2934,17 @@ brin_stat(PG_FUNCTION_ARGS)
 	if (BufferIsValid(buf))
 		UnlockReleaseBuffer(buf);
 
-	brin_free_desc(bdesc);
 	brinRevmapTerminate(revmap);
 
 	snprintf(ptr, 1024 - VARHDRSZ,
 		"Number of revmap pages:        %u\n"
-		"Number of empty revmap pages:  %u\n"
+		"Number of unsummarized ranges: %u\n"
 		"Number of regular pages:       %u\n"
 		"Number of tuples:              %u\n"
 		"Used space:                    "UINT64_FORMAT" bytes\n"
 		"Free space:                    "UINT64_FORMAT" bytes\n",
 		numRevmapPages,
-		numEmptyPages,
+		numUnsummarizedRanges,
 		numRegularPages,
 		numTuples,
 		usedSpace,
