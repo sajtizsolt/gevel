@@ -230,9 +230,50 @@ SELECT val, nrow FROM gin_stat('idx_test_gin_arr') AS t(val int, nrow int) LIMIT
 SELECT tid, level FROM spgist_print('idx_test_spgist')
   AS t(tid tid, allthesame bool, node int, level int, tid_pointer tid, prefix point, label int, leaf point) LIMIT 1;
 
+-- Multi-level B-Tree (regression test for uninitialized maxlevel in btree_stat)
+CREATE TABLE test_btree_multi (id int);
+INSERT INTO test_btree_multi SELECT generate_series(1, 1000);
+CREATE INDEX idx_test_btree_multi ON test_btree_multi USING btree (id);
+SELECT btree_stat('idx_test_btree_multi');
+
+-- GIN pending list (fastupdate = on): pending pages must not be counted as entryInnerPages
+CREATE TABLE test_gin_pending (arr int[]);
+CREATE INDEX idx_test_gin_pending ON test_gin_pending USING gin (arr) WITH (fastupdate = on);
+INSERT INTO test_gin_pending SELECT ARRAY[i, i + 1] FROM generate_series(1, 50) AS i;
+SELECT gin_statpage('idx_test_gin_pending');
+
+-- SP-GiST redirect handling (DELETE + VACUUM on SP-GiST)
+CREATE TABLE test_spgist_redir (p point);
+INSERT INTO test_spgist_redir SELECT point(i, i) FROM generate_series(1, 200) AS i;
+CREATE INDEX idx_test_spgist_redir ON test_spgist_redir USING spgist (p);
+DELETE FROM test_spgist_redir WHERE p[0] <= 100;
+VACUUM test_spgist_redir;
+SELECT count(*) >= 0 AS spgist_redir_ok FROM spgist_print('idx_test_spgist_redir')
+  AS t(tid tid, allthesame bool, node int, level int, tid_pointer tid, prefix point, label int, leaf point);
+
+-- Privilege checks: non-superuser must be denied at SQL and C levels
+CREATE ROLE gevel_unpriv NOSUPERUSER;
+DO $$
+BEGIN
+  SET LOCAL ROLE gevel_unpriv;
+  PERFORM btree_stat('idx_test_btree');
+EXCEPTION WHEN OTHERS THEN
+  RAISE NOTICE 'Handled unprivileged SQL error: %', SQLERRM;
+END $$;
+GRANT EXECUTE ON FUNCTION btree_stat(text) TO gevel_unpriv;
+DO $$
+BEGIN
+  SET LOCAL ROLE gevel_unpriv;
+  PERFORM btree_stat('idx_test_btree');
+EXCEPTION WHEN OTHERS THEN
+  RAISE NOTICE 'Handled unprivileged C error: %', SQLERRM;
+END $$;
+REVOKE ALL ON FUNCTION btree_stat(text) FROM gevel_unpriv;
+DROP ROLE gevel_unpriv;
+
 -- ================================================================
 -- 8. Teardown
 -- ================================================================
-DROP TABLE test_gist, test_btree, test_btree_inc, test_gin, test_gin_multi, test_gin_posting,
-           test_spgist, test_spgist_text, test_spgist_poly, test_spgist_range, test_spgist_null, test_brin, test_empty, test_part;
+DROP TABLE test_gist, test_btree, test_btree_inc, test_btree_multi, test_gin, test_gin_multi, test_gin_posting, test_gin_pending,
+           test_spgist, test_spgist_text, test_spgist_poly, test_spgist_range, test_spgist_null, test_spgist_redir, test_brin, test_empty, test_part;
 DROP EXTENSION gevel;
