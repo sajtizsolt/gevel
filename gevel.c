@@ -1496,34 +1496,37 @@ spgist_stat(PG_FUNCTION_ARGS)
 	index_close(index, AccessShareLock);
 
 	totalPages--;			   /* discount metapage */
+	{
+		BlockNumber livePages = (totalPages > deletedPages) ? (totalPages - deletedPages) : 0;
 
-	snprintf(res, sizeof(res),
-			 "totalPages:         %u\n"
-			 "deletedPages:       %u\n"
-			 "innerPages:         %u\n"
-			 "leafPages:          %u\n"
-			 "emptyPages:         %u\n"
-			 "usedSpace:          %.2f kbytes\n"
-			 "usedInnerSpace:     %.2f kbytes\n"
-			 "usedLeafSpace:      %.2f kbytes\n"
-			 "freeSpace:          %.2f kbytes\n"
-			 "fillRatio:          %.2f%%\n"
-			 "leafTuples:         " INT64_FORMAT "\n"
-			 "innerTuples:        " INT64_FORMAT "\n"
-			 "innerAllTheSame:    " INT64_FORMAT "\n"
-			 "leafPlaceholders:   " INT64_FORMAT "\n"
-			 "innerPlaceholders:  " INT64_FORMAT "\n"
-			 "leafRedirects:      " INT64_FORMAT "\n"
-			 "innerRedirects:     " INT64_FORMAT,
-			 totalPages, deletedPages, innerPages, leafPages, emptyPages,
-			 usedSpace / 1024.0,
-			 usedInnerSpace / 1024.0,
-			 usedLeafSpace / 1024.0,
-			 (((double) bufferSize) * ((double) totalPages) - usedSpace) / 1024,
-			 100.0 * (usedSpace / (((double) bufferSize) * ((double) totalPages))),
-			 leafTuples, innerTuples, nAllTheSame,
-			 nLeafPlaceholder, nInnerPlaceholder,
-			 nLeafRedirect, nInnerRedirect);
+		snprintf(res, sizeof(res),
+				 "totalPages:         %u\n"
+				 "deletedPages:       %u\n"
+				 "innerPages:         %u\n"
+				 "leafPages:          %u\n"
+				 "emptyPages:         %u\n"
+				 "usedSpace:          %.2f kbytes\n"
+				 "usedInnerSpace:     %.2f kbytes\n"
+				 "usedLeafSpace:      %.2f kbytes\n"
+				 "freeSpace:          %.2f kbytes\n"
+				 "fillRatio:          %.2f%%\n"
+				 "leafTuples:         " INT64_FORMAT "\n"
+				 "innerTuples:        " INT64_FORMAT "\n"
+				 "innerAllTheSame:    " INT64_FORMAT "\n"
+				 "leafPlaceholders:   " INT64_FORMAT "\n"
+				 "innerPlaceholders:  " INT64_FORMAT "\n"
+				 "leafRedirects:      " INT64_FORMAT "\n"
+				 "innerRedirects:     " INT64_FORMAT,
+				 totalPages, deletedPages, innerPages, leafPages, emptyPages,
+				 usedSpace / 1024.0,
+				 usedInnerSpace / 1024.0,
+				 usedLeafSpace / 1024.0,
+				 livePages > 0 ? (((double) bufferSize) * ((double) livePages) - usedSpace) / 1024.0 : 0.0,
+				 livePages > 0 ? 100.0 * (usedSpace / (((double) bufferSize) * ((double) livePages))) : 0.0,
+				 leafTuples, innerTuples, nAllTheSame,
+				 nLeafPlaceholder, nInnerPlaceholder,
+				 nLeafRedirect, nInnerRedirect);
+	}
 
 	PG_FREE_IF_COPY(name, 0);
 	PG_RETURN_DATUM(CStringGetTextDatum(res));
@@ -1941,6 +1944,7 @@ gin_statpage(PG_FUNCTION_ARGS)
 				deletedPages = 0,
 				emptyDataPages = 0,
 #endif
+				pendingPages = 0,
 				entryPages = 0,
 				dataPages = 0,
 				dataInnerPages = 0,
@@ -1988,6 +1992,7 @@ gin_statpage(PG_FUNCTION_ARGS)
 				 "deletedPages:          0\n"
 				 "emptyDataPages:        0\n"
 #endif
+				 "pendingPages:          0\n"
 				 "dataPages:             0\n"
 				 "dataInnerPages:        0\n"
 				 "dataLeafPages:         0\n"
@@ -2037,7 +2042,7 @@ gin_statpage(PG_FUNCTION_ARGS)
 #endif
 		if (GinPageIsList(page))
 		{
-			/* Pending list page (fastupdate = on); not part of entry tree */
+			pendingPages++;
 		}
 		else if (GinPageIsData(page))
 		{
@@ -2142,6 +2147,7 @@ gin_statpage(PG_FUNCTION_ARGS)
 			 "deletedPages:          %u\n"
 			 "emptyDataPages:        %u\n"
 #endif
+			 "pendingPages:          %u\n"
 			 "dataPages:             %u\n"
 			 "dataInnerPages:        %u\n"
 			 "dataLeafPages:         %u\n"
@@ -2164,6 +2170,7 @@ gin_statpage(PG_FUNCTION_ARGS)
 			 deletedPages,
 			 emptyDataPages,
 #endif
+			 pendingPages,
 			 dataPages,
 			 dataInnerPages,
 			 dataLeafPages,
@@ -2262,7 +2269,11 @@ btree_deep_search(Relation rel, int level,
 #if PG_VERSION_NUM >= 130000
 					itup = (IndexTuple) PageGetItem(page, iid);
 					if (BTreeTupleIsPosting(itup))
-						dataTuples += (BTreeTupleGetNPosting(itup) - 1);
+					{
+						int extra = BTreeTupleGetNPosting(itup) - 1;
+						dataTuples += extra;
+						btreeIdxInfo->idxStat.numtuple += extra;
+					}
 #endif
 				}
 				btreeIdxInfo->idxStat.numleaftuple += dataTuples;

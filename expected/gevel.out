@@ -138,6 +138,7 @@ SELECT gin_statpage('idx_test_gin_ts');
  totalPages:            1   +
  deletedPages:          0   +
  emptyDataPages:        0   +
+ pendingPages:          0   +
  dataPages:             0   +
  dataInnerPages:        0   +
  dataLeafPages:         0   +
@@ -204,6 +205,7 @@ SELECT gin_statpage('idx_test_gin_posting');
  totalPages:            1   +
  deletedPages:          0   +
  emptyDataPages:        0   +
+ pendingPages:          0   +
  dataPages:             0   +
  dataInnerPages:        0   +
  dataLeafPages:         0   +
@@ -436,6 +438,7 @@ SELECT gin_statpage('idx_empty_gin');
  totalPages:            1   +
  deletedPages:          0   +
  emptyDataPages:        0   +
+ pendingPages:          0   +
  dataPages:             0   +
  dataInnerPages:        0   +
  dataLeafPages:         0   +
@@ -616,6 +619,7 @@ SELECT gin_statpage('idx_test_gin_pending');
  totalPages:            2   +
  deletedPages:          0   +
  emptyDataPages:        0   +
+ pendingPages:          1   +
  dataPages:             0   +
  dataInnerPages:        0   +
  dataLeafPages:         0   +
