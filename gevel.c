@@ -37,12 +37,14 @@
 #endif
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
-#include "utils/datum.h"
 #include "utils/fmgroids.h"
 #include <fmgr.h>
 #include <funcapi.h>
 #include "utils/memutils.h"
-#include <access/heapam.h>
+#include "utils/rel.h"
+#if PG_VERSION_NUM >= 80400
+#include "nodes/tidbitmap.h"
+#endif
 #include <catalog/pg_type.h>
 #include <access/relscan.h>
 #if PG_VERSION_NUM >= 120000
@@ -95,7 +97,7 @@ safe_index_datum(Datum val, Form_pg_attribute att)
 	if (att->attbyval)
 		return val;
 	if (att->attlen == -1)
-		return PointerGetDatum(pg_detoast_datum_copy((struct varlena *) DatumGetPointer(val)));
+		return PointerGetDatum(PG_DETOAST_DATUM_COPY(val));
 	return datumCopy(val, att->attbyval, att->attlen);
 }
 
@@ -638,6 +640,9 @@ setup_firstcall(FuncCallContext  *funcctx, text *name) {
 			TS_GET_TYPEVAL(st, i, attndims)
 		);
 	}
+#if PG_VERSION_NUM >= 190000
+	TupleDescFinalize(tupdesc);
+#endif
 	BlessTupleDesc(tupdesc);
 
 	st->dvalues = (Datum *) palloc((tupdesc->natts+2) * sizeof(Datum));
@@ -1019,6 +1024,9 @@ gin_setup_firstcall(FuncCallContext  *funcctx, text *name, int attnum) {
 			TS_GET_TYPEVAL(st, st->attnum, atttypmod),
 			TS_GET_TYPEVAL(st, st->attnum, attndims));
 	TupleDescInitEntry(tupdesc, 2, "nrow", INT4OID, -1, 0);
+#if PG_VERSION_NUM >= 190000
+	TupleDescFinalize(tupdesc);
+#endif
 	BlessTupleDesc(tupdesc);
 
 	memset( st->nulls, ISNOTNULL, 2*sizeof(*st->nulls) );
@@ -1572,7 +1580,7 @@ safe_spgist_datum(Datum val, SpGistTypeDesc *typedesc)
 	if (typedesc->attbyval)
 		return val;
 	if (typedesc->attlen == -1)
-		return PointerGetDatum(pg_detoast_datum_copy((struct varlena *) DatumGetPointer(val)));
+		return PointerGetDatum(PG_DETOAST_DATUM_COPY(val));
 	return datumCopy(val, typedesc->attbyval, typedesc->attlen);
 }
 
@@ -1708,6 +1716,9 @@ spgist_print(PG_FUNCTION_ARGS)
 					(leafType == VOIDOID) ? INT4OID : leafType, -1, 0);
 		}
 
+#if PG_VERSION_NUM >= 190000
+		TupleDescFinalize(tupdesc);
+#endif
 		BlessTupleDesc(tupdesc);
 
 		funcctx->attinmeta = TupleDescGetAttInMetadata(tupdesc);
@@ -2115,9 +2126,12 @@ gin_statpage(PG_FUNCTION_ARGS)
 					}
 					else if (GinItupIsCompressed(itup))
 					{
-						GinPostingList *list = (GinPostingList *)GinGetPosting(itup);
-						entryPostingCount += GinGetNPosting(itup);
-						entryPostingSize += SizeOfGinPostingList(list);
+						if (GinGetNPosting(itup) > 0)
+						{
+							GinPostingList *list = (GinPostingList *)GinGetPosting(itup);
+							entryPostingCount += GinGetNPosting(itup);
+							entryPostingSize += SizeOfGinPostingList(list);
+						}
 						entryAttrSize += GinGetPostingOffset(itup) - IndexInfoFindDataOffset((itup)->t_info);
 					}
 					else
@@ -2568,13 +2582,6 @@ btree_setup_firstcall(FuncCallContext  *funcctx, text *name)
 									   ALLOCSET_DEFAULT_SIZES);
 	funcctx->user_fctx = (void*)st;
 
-	if (RelationGetNumberOfBlocks(st->index) == 0)
-	{
-		MemoryContextSwitchTo(oldcontext);
-		st->item = NULL;
-		return;
-	}
-
 	tupdesc = CreateTemplateTupleDesc(st->index->rd_att->natts+2);
 	TupleDescInitEntry(tupdesc, 1, "level", INT4OID, -1, 0);
 	TupleDescInitEntry(tupdesc, 2, "valid", BOOLOID, -1, 0);
@@ -2589,6 +2596,9 @@ btree_setup_firstcall(FuncCallContext  *funcctx, text *name)
 			TS_GET_TYPEVAL(st, i, atttypmod),
 			TS_GET_TYPEVAL(st, i, attndims) );
 	}
+#if PG_VERSION_NUM >= 190000
+	TupleDescFinalize(tupdesc);
+#endif
 	BlessTupleDesc(tupdesc);
 
 
@@ -2602,21 +2612,23 @@ btree_setup_firstcall(FuncCallContext  *funcctx, text *name)
 	cb->arg = (void *) funcctx;
 	MemoryContextRegisterResetCallback(funcctx->multi_call_memory_ctx, cb);
 
-	buffer = _bt_gettrueroot(st->index);
-	if (BufferIsValid(buffer))
+	if (RelationGetNumberOfBlocks(st->index) > 0)
 	{
-		blk = BufferGetBlockNumber(buffer);
-		UnlockReleaseBuffer(buffer);
+		buffer = _bt_gettrueroot(st->index);
+		if (BufferIsValid(buffer))
+		{
+			blk = BufferGetBlockNumber(buffer);
+			UnlockReleaseBuffer(buffer);
 
-		MemoryContextSwitchTo(oldcontext);
+			MemoryContextSwitchTo(oldcontext);
 
-		pushBtPPage(funcctx, blk, 1);
+			pushBtPPage(funcctx, blk, 1);
+			return;
+		}
 	}
-	else
-	{
-		MemoryContextSwitchTo(oldcontext);
-		st->item = NULL;
-	}
+
+	MemoryContextSwitchTo(oldcontext);
+	st->item = NULL;
 }
 
 /*

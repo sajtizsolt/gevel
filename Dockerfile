@@ -1,4 +1,4 @@
-FROM postgres:18-alpine
+FROM postgres:19.0-alpine
 
 WORKDIR /tmp/gevel
 COPY Makefile gevel.c gevel.control gevel--1.0.sql ./

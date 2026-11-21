@@ -287,9 +287,26 @@ END $$;
 REVOKE ALL ON FUNCTION btree_stat(text) FROM gevel_unpriv;
 DROP ROLE gevel_unpriv;
 
+-- Covering GiST index with non-key INCLUDE column
+CREATE TABLE test_gist_inc (id int, b box, payload text);
+INSERT INTO test_gist_inc VALUES
+  (1, box(point(0,0), point(1,1)), 'alpha'),
+  (2, box(point(2,2), point(3,3)), 'beta');
+CREATE INDEX idx_test_gist_inc ON test_gist_inc USING gist (b) INCLUDE (payload);
+SELECT * FROM gist_print('idx_test_gist_inc') AS t(level int, valid bool, b box, payload text)
+  ORDER BY b::text;
+
+-- GIN vacuumed 0-posting compressed entry tuples must not read out-of-bounds
+CREATE TABLE test_gin_vac (arr int[]);
+INSERT INTO test_gin_vac SELECT ARRAY[1, i] FROM generate_series(1, 20) AS i;
+CREATE INDEX idx_test_gin_vac ON test_gin_vac USING gin (arr) WITH (fastupdate = off);
+DELETE FROM test_gin_vac;
+VACUUM test_gin_vac;
+SELECT gin_statpage('idx_test_gin_vac');
+
 -- ================================================================
 -- 8. Teardown
 -- ================================================================
-DROP TABLE test_gist, test_btree, test_btree_inc, test_btree_multi, test_gin, test_gin_multi, test_gin_posting, test_gin_pending,
-           test_spgist, test_spgist_text, test_spgist_poly, test_spgist_range, test_spgist_null, test_spgist_redir, test_brin, test_empty, test_part;
+DROP TABLE test_gist, test_gist_inc, test_btree, test_btree_inc, test_btree_multi, test_gin, test_gin_multi, test_gin_posting, test_gin_pending,
+           test_gin_vac, test_spgist, test_spgist_text, test_spgist_poly, test_spgist_range, test_spgist_null, test_spgist_redir, test_brin, test_empty, test_part;
 DROP EXTENSION gevel;

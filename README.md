@@ -6,7 +6,7 @@ This is a fork of the [original](http://www.sigaev.ru/git/gitweb.cgi?p=gevel.git
 
 ## Supported PostgreSQL Versions
 
-Only the currently maintained PostgreSQL versions (**15, 16, 17, and 18**) are supported, with a focus on the latest release (**18**). Compatibility code for earlier PostgreSQL versions may still exist in the codebase, but it is unmaintained and untested.
+Only the currently maintained PostgreSQL versions (**15, 16, 17, 18, and 19**) are supported, with a focus on the latest release (**19**). Compatibility code for earlier PostgreSQL versions may still exist in the codebase, but it is unmaintained and untested.
 
 ## Quick Start (Docker)
 
