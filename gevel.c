@@ -3,38 +3,26 @@
 #include "access/genam.h"
 #include "access/xact.h"
 #include "access/gin.h"
-#if PG_VERSION_NUM >= 90400
 #include "utils/snapmgr.h"
-#endif
-#if PG_VERSION_NUM >= 90100
 #include "access/gin_private.h"
-#endif
 #include "access/gist.h"
 #include "access/gist_private.h"
 #include "access/gistscan.h"
-#if PG_VERSION_NUM >= 90200
 #include "access/spgist_private.h"
 #include "access/spgist.h"
 #include "utils/datum.h"
 #ifndef SGLT_GET_NEXTOFFSET
 #define SGLT_GET_NEXTOFFSET(tup) ((tup)->nextOffset)
 #endif
-#endif
 #include "access/heapam.h"
 #include "catalog/index.h"
-#if PG_VERSION_NUM >= 90600
-#include <catalog/pg_am.h>
-#endif
+#include "catalog/pg_am.h"
 #include "miscadmin.h"
 #include "storage/lmgr.h"
 #include "catalog/namespace.h"
-#if PG_VERSION_NUM >= 80300
-#include <tsearch/ts_utils.h>
-#endif
-#if PG_VERSION_NUM >= 100000
-#include <utils/regproc.h>
-#include <utils/varlena.h>
-#endif
+#include "tsearch/ts_utils.h"
+#include "utils/regproc.h"
+#include "utils/varlena.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/fmgroids.h"
@@ -42,17 +30,14 @@
 #include <funcapi.h>
 #include "utils/memutils.h"
 #include "utils/rel.h"
-#if PG_VERSION_NUM >= 80400
 #include "nodes/tidbitmap.h"
-#endif
-#include <catalog/pg_type.h>
-#include <access/relscan.h>
-#if PG_VERSION_NUM >= 120000
-#include <access/nbtree.h>
-#include <access/brin.h>
-#include <access/brin_revmap.h>
-#include <access/brin_page.h>
-#include <access/brin_tuple.h>
+#include "catalog/pg_type.h"
+#include "access/relscan.h"
+#include "access/nbtree.h"
+#include "access/brin.h"
+#include "access/brin_revmap.h"
+#include "access/brin_page.h"
+#include "access/brin_tuple.h"
 
 #if PG_VERSION_NUM >= 170000
 #define GEVEL_BRIN_REVMAP_INIT(index, ppr) brinRevmapInitialize(index, ppr)
@@ -64,32 +49,12 @@
 	brinGetTupleForHeapBlock(revmap, blk, pbuf, poff, psize, lock, NULL)
 #endif
 
-#endif
-
-
 #ifdef PAGESIZE
 #undef PAGESIZE
 #endif
 #define PAGESIZE	(BLCKSZ - MAXALIGN(sizeof(PageHeaderData) + sizeof(ItemIdData)))
 
-#ifndef PG_NARGS
-#define PG_NARGS() (fcinfo->nargs)
-#endif
-
-#if PG_VERSION_NUM >= 90600
-#define	ISNULL		true
-#define ISNOTNULL	false
-#define heap_formtuple	heap_form_tuple
-#else
-#define ISNULL		'n'
-#define ISNOTNULL	' '
-#endif
-
-#if PG_VERSION_NUM >= 110000
 #define INDEX_GET_ATTR(r, i)	TupleDescAttr((r)->rd_att, (i))
-#else
-#define INDEX_GET_ATTR(r, i)	((r)->rd_att->attrs[(i)])
-#endif
 
 static Datum
 safe_index_datum(Datum val, Form_pg_attribute att)
@@ -110,18 +75,11 @@ typedef struct {
 
 static Relation checkOpenedRelation(Relation r, Oid PgAmOid);
 
-#ifdef PG_MODULE_MAGIC
-/* >= 8.2 */
-
 PG_MODULE_MAGIC;
 
 static Relation
 gist_index_open(RangeVar *relvar) {
-#if PG_VERSION_NUM < 90200
-	Oid relOid = RangeVarGetRelid(relvar, false);
-#else
 	Oid relOid = RangeVarGetRelid(relvar, NoLock, false);
-#endif
 	return checkOpenedRelation(
 				index_open(relOid, AccessShareLock), GIST_AM_OID);
 }
@@ -130,18 +88,13 @@ gist_index_open(RangeVar *relvar) {
 
 static Relation
 gin_index_open(RangeVar *relvar) {
-#if PG_VERSION_NUM < 90200
-	Oid relOid = RangeVarGetRelid(relvar, false);
-#else
 	Oid relOid = RangeVarGetRelid(relvar, NoLock, false);
-#endif
 	return checkOpenedRelation(
 				index_open(relOid, AccessShareLock), GIN_AM_OID);
 }
 
 #define gin_index_close(r) index_close((r), AccessShareLock)
 
-#if PG_VERSION_NUM >= 120000
 static Relation
 btree_index_open(RangeVar *relvar) {
 	Oid relOid = RangeVarGetRelid(relvar, NoLock, false);
@@ -159,63 +112,6 @@ brin_index_open(Oid indexOid)
 }
 
 #define	brin_index_close(r)	index_close((r), AccessShareLock)
-#endif
-
-#else /* <8.2 */
-
-static Relation
-gist_index_open(RangeVar *relvar) {
-	Relation rel = index_openrv(relvar);
-
-	LockRelation(rel, AccessExclusiveLock);
-	return checkOpenedRelation(rel, GIST_AM_OID);
-}
-
-static void
-gist_index_close(Relation rel) {
-	UnlockRelation(rel, AccessExclusiveLock);
-	index_close(rel);
-}
-
-static Relation
-gin_index_open(RangeVar *relvar) {
-	Relation rel = index_openrv(relvar);
-
-	LockRelation(rel, AccessShareLock);
-	return checkOpenedRelation(rel, GIN_AM_OID);
-}
-
-static void
-gin_index_close(Relation rel) {
-	UnlockRelation(rel, AccessShareLock);
-	index_close(rel);
-}
-
-static Relation
-btree_index_open(RangeVar *relvar) {
-	Relation rel = index_openrv(relvar);
-
-	LockRelation(rel, AccessExclusiveLock);
-	return checkOpenedRelation(rel, BTREE_AM_OID);
-}
-
-static void
-btree_index_close(Relation rel) {
-	UnlockRelation(rel, AccessExclusiveLock);
-	index_close(rel);
-}
-
-#endif
-
-#if PG_VERSION_NUM >= 160000
-#define stringToQualifiedNameList(x,y)	stringToQualifiedNameList(x, NULL)
-#elif PG_VERSION_NUM >= 80300
-#define stringToQualifiedNameList(x,y)	stringToQualifiedNameList(x)
-#endif
-
-#if PG_VERSION_NUM < 80300
-#define SET_VARSIZE(p,l)	VARATT_SIZEP(p)=(l)
-#endif
 
 static void
 gevel_require_superuser(void)
@@ -236,11 +132,9 @@ checkOpenedRelation(Relation r, Oid PgAmOid) {
 					RelationGetRelationName(r)
 			);
 
-#if PG_VERSION_NUM >= 110000
 	if ( r->rd_rel->relkind == RELKIND_PARTITIONED_INDEX )
 		elog(ERROR, "\"%s\" is a partitioned index; inspect individual partition indexes instead",
 					RelationGetRelationName(r));
-#endif
 
 	if ( r->rd_rel->relam != PgAmOid )
 		elog(ERROR, "Index %s.%s has wrong type",
@@ -339,14 +233,13 @@ PG_FUNCTION_INFO_V1(gist_tree);
 Datum	gist_tree(PG_FUNCTION_ARGS);
 Datum
 gist_tree(PG_FUNCTION_ARGS) {
-	text	*name=PG_GETARG_TEXT_P(0);
-	char *relname = text_to_cstring(name);
+	text	*name=PG_GETARG_TEXT_PP(0);
 	RangeVar   *relvar;
 	Relation		index;
 	List	   *relname_list;
 	IdxInfo	info;
 
-	relname_list = stringToQualifiedNameList(relname, "gist_tree");
+	relname_list = textToQualifiedNameList(name);
 	relvar = makeRangeVarFromNameList(relname_list);
 	index = gist_index_open(relvar);
 	PG_FREE_IF_COPY(name,0);
@@ -360,7 +253,6 @@ gist_tree(PG_FUNCTION_ARGS) {
 	if (RelationGetNumberOfBlocks(index) == 0)
 	{
 		gist_index_close(index);
-		pfree(relname);
 		SET_VARSIZE(info.txt, VARHDRSZ);
 		PG_RETURN_POINTER(info.txt);
 	}
@@ -368,7 +260,6 @@ gist_tree(PG_FUNCTION_ARGS) {
 	gist_dumptree(index, 0, GIST_ROOT_BLKNO, 0, &info);
 
 	gist_index_close(index);
-	pfree(relname);
 
 	SET_VARSIZE(info.txt, info.ptr-((char*)info.txt));
 	PG_RETURN_POINTER(info.txt);
@@ -461,8 +352,7 @@ PG_FUNCTION_INFO_V1(gist_stat);
 Datum	gist_stat(PG_FUNCTION_ARGS);
 Datum
 gist_stat(PG_FUNCTION_ARGS) {
-	text	*name=PG_GETARG_TEXT_P(0);
-	char *relname = text_to_cstring(name);
+	text	*name=PG_GETARG_TEXT_PP(0);
 	RangeVar   *relvar;
 	Relation		index;
 	List	   *relname_list;
@@ -470,7 +360,7 @@ gist_stat(PG_FUNCTION_ARGS) {
 	text *out=(text*)palloc(1024);
 	char *ptr=((char*)out)+VARHDRSZ;
 
-	relname_list = stringToQualifiedNameList(relname, "gist_stat");
+	relname_list = textToQualifiedNameList(name);
 	relvar = makeRangeVarFromNameList(relname_list);
 	index = gist_index_open(relvar);
 	PG_FREE_IF_COPY(name,0);
@@ -480,7 +370,6 @@ gist_stat(PG_FUNCTION_ARGS) {
 	if (RelationGetNumberOfBlocks(index) == 0)
 	{
 		gist_index_close(index);
-		pfree(relname);
 		snprintf(ptr, 1024 - VARHDRSZ,
 			"Number of levels:          0\n"
 			"Number of pages:           0\n"
@@ -499,7 +388,6 @@ gist_stat(PG_FUNCTION_ARGS) {
 	gist_stattree(index, 0, GIST_ROOT_BLKNO, 0, &info);
 
 	gist_index_close(index);
-	pfree(relname);
 
 	snprintf(ptr, 1024 - VARHDRSZ,
 		"Number of levels:          %d\n"
@@ -539,11 +427,7 @@ typedef struct {
 	RangeVar	*relvar;
 	Relation	index;
 	Datum		*dvalues;
-#if PG_VERSION_NUM >= 90600
 	bool		*nulls;
-#else
-	char		*nulls;
-#endif
 	GPItem		*item;
 	MemoryContext	tmpctx;
 } TypeStorage;
@@ -584,13 +468,7 @@ popGPPage( FuncCallContext *funcctx ) {
 	return st->item;
 }
 
-#if PG_VERSION_NUM >= 170000
 #define TS_GET_TYPEVAL(s, i, v)	TupleDescAttr((s)->index->rd_att, (i))->v
-#elif PG_VERSION_NUM >= 110000
-#define TS_GET_TYPEVAL(s, i, v)	(s)->index->rd_att->attrs[(i)].v
-#else
-#define TS_GET_TYPEVAL(s, i, v)	(s)->index->rd_att->attrs[(i)]->v
-#endif
 
 static void close_call( FuncCallContext  *funcctx );
 
@@ -604,7 +482,6 @@ static void
 setup_firstcall(FuncCallContext  *funcctx, text *name) {
 	MemoryContext	 oldcontext;
 	TypeStorage	 *st;
-	char *relname = text_to_cstring(name);
 	TupleDesc			tupdesc;
 	char			attname[NAMEDATALEN];
 	int i;
@@ -614,7 +491,7 @@ setup_firstcall(FuncCallContext  *funcctx, text *name) {
 
 	st=(TypeStorage*)palloc( sizeof(TypeStorage) );
 	memset(st,0,sizeof(TypeStorage));
-	st->relname_list = stringToQualifiedNameList(relname, "gist_tree");
+	st->relname_list = textToQualifiedNameList(name);
 	st->relvar = makeRangeVarFromNameList(st->relname_list);
 	st->index = gist_index_open(st->relvar);
 	st->tmpctx = AllocSetContextCreate(funcctx->multi_call_memory_ctx,
@@ -622,11 +499,7 @@ setup_firstcall(FuncCallContext  *funcctx, text *name) {
 									   ALLOCSET_DEFAULT_SIZES);
 	funcctx->user_fctx = (void*)st;
 
-#if PG_VERSION_NUM >= 120000
 	tupdesc = CreateTemplateTupleDesc(st->index->rd_att->natts+2);
-#else
-	tupdesc = CreateTemplateTupleDesc(st->index->rd_att->natts+2, false);
-#endif
 	TupleDescInitEntry(tupdesc, 1, "level", INT4OID, -1, 0);
 	TupleDescInitEntry(tupdesc, 2, "valid", BOOLOID, -1, 0);
 	for (i = 0; i < st->index->rd_att->natts; i++) {
@@ -649,9 +522,6 @@ setup_firstcall(FuncCallContext  *funcctx, text *name) {
 	st->nulls = palloc((tupdesc->natts+2) * sizeof(*st->nulls));
 
 	funcctx->attinmeta = TupleDescGetAttInMetadata(tupdesc);
-#if PG_VERSION_NUM < 120000
-	funcctx->slot = TupleDescGetSlot(tupdesc);
-#endif
 
 	cb = (MemoryContextCallback *) MemoryContextAlloc(funcctx->multi_call_memory_ctx, sizeof(MemoryContextCallback));
 	cb->func = gist_print_cleanup_callback;
@@ -659,7 +529,6 @@ setup_firstcall(FuncCallContext  *funcctx, text *name) {
 	MemoryContextRegisterResetCallback(funcctx->multi_call_memory_ctx, cb);
 
 	MemoryContextSwitchTo(oldcontext);
-	pfree(relname);
 
 	if (RelationGetNumberOfBlocks(st->index) > 0)
 		pushGPPage(funcctx, GIST_ROOT_BLKNO, 1);
@@ -771,28 +640,24 @@ gist_print(PG_FUNCTION_ARGS) {
 			downlink = ItemPointerGetBlockNumber(&(ituple->t_tid));
 		current_level = st->item->level;
 
-#if PG_VERSION_NUM >= 110000
 		max_natts = isLeaf
 						? st->index->rd_att->natts
 						: IndexRelationGetNumberOfKeyAttributes(st->index);
-#else
-		max_natts = st->index->rd_att->natts;
-#endif
 
 		/* Switch to per-tuple memory context for datum detoasting/copying */
 		oldcontext = MemoryContextSwitchTo(st->tmpctx);
 
 		st->dvalues[0] = Int32GetDatum(current_level);
-		st->nulls[0] = ISNOTNULL;
+		st->nulls[0] = false;
 		st->dvalues[1] = BoolGetDatum(isInvalid ? false : true);
-		st->nulls[1] = ISNOTNULL;
+		st->nulls[1] = false;
 
 		for (i = 2; i < funcctx->attinmeta->tupdesc->natts; i++)
 		{
 			if (isInvalid || (i - 1 > max_natts))
 			{
 				st->dvalues[i] = (Datum) 0;
-				st->nulls[i] = ISNULL;
+				st->nulls[i] = true;
 			}
 			else
 			{
@@ -800,14 +665,14 @@ gist_print(PG_FUNCTION_ARGS) {
 				if (isnull)
 				{
 					st->dvalues[i] = (Datum) 0;
-					st->nulls[i] = ISNULL;
+					st->nulls[i] = true;
 				}
 				else
 				{
 					/* Fix 5: detoast & safe copy into tmpctx */
 					Form_pg_attribute att = INDEX_GET_ATTR(st->index, i - 2);
 					st->dvalues[i] = safe_index_datum(val, att);
-					st->nulls[i] = ISNOTNULL;
+					st->nulls[i] = false;
 				}
 			}
 		}
@@ -822,12 +687,8 @@ gist_print(PG_FUNCTION_ARGS) {
 		if (!isLeaf && BlockNumberIsValid(downlink))
 			pushGPPage(funcctx, downlink, current_level + 1);
 
-		htuple = heap_formtuple(funcctx->attinmeta->tupdesc, st->dvalues, st->nulls);
-#if PG_VERSION_NUM >= 120000
+		htuple = heap_form_tuple(funcctx->attinmeta->tupdesc, st->dvalues, st->nulls);
 		result = HeapTupleGetDatum(htuple);
-#else
-		result = TupleGetDatum(funcctx->slot, htuple);
-#endif
 
 		MemoryContextSwitchTo(oldcontext);
 
@@ -847,15 +708,9 @@ typedef struct GinStatState {
 	bool			bufferIsLocked;
 	OffsetNumber	offset;
 	Datum			curval;
-#if PG_VERSION_NUM >= 90100
 	GinNullCategory	category;
-#endif
 	Datum			dvalues[2];
-#if PG_VERSION_NUM >= 110000
 	bool			nulls[2];
-#else
-	char			nulls[2];
-#endif
 	MemoryContext	tmpctx;
 } GinStatState;
 
@@ -926,11 +781,7 @@ refindPosition(GinStatState *st)
 
 	for(;;) {
 		int				cmp;
-#if PG_VERSION_NUM >= 90100
 		GinNullCategory	category;
-#elif PG_VERSION_NUM < 80400
-		bool			isnull = false;
-#endif
 		Datum			datum;
 		IndexTuple		itup;
 
@@ -940,27 +791,10 @@ refindPosition(GinStatState *st)
 		page = BufferGetPage(st->buffer);
 
 		itup = (IndexTuple) PageGetItem(page, PageGetItemId(page, st->offset));
-#if PG_VERSION_NUM >= 90100
 		datum = gintuple_get_key(&st->ginstate, itup, &category);
 		cmp = ginCompareAttEntries(&st->ginstate,
 									st->attnum + 1, st->curval, st->category,
 									gintuple_get_attrnum(&st->ginstate, itup), datum, category);
-#elif PG_VERSION_NUM >= 80400
-		datum = gin_index_getattr(&st->ginstate, itup);
-
-		cmp = compareAttEntries(&st->ginstate,
-									st->attnum + 1, st->curval,
-									gintuple_get_attrnum(&st->ginstate, itup), datum);
-#else
-		datum = index_getattr(itup, FirstOffsetNumber, st->ginstate.tupdesc, &isnull);
-
-		cmp = DatumGetInt32(
-				FunctionCall2(
-						&st->ginstate.compareFn,
-						st->curval,
-						datum
-					));
-#endif
 		if ( cmp <= 0 )
 		{
 			if ( st->curval && !TS_GET_TYPEVAL(st, st->attnum, attbyval) )
@@ -989,7 +823,6 @@ static void
 gin_setup_firstcall(FuncCallContext  *funcctx, text *name, int attnum) {
 	MemoryContext	 oldcontext;
 	GinStatState	 *st;
-	char *relname = text_to_cstring(name);
 	TupleDesc			tupdesc;
 	MemoryContextCallback *cb;
 
@@ -998,27 +831,19 @@ gin_setup_firstcall(FuncCallContext  *funcctx, text *name, int attnum) {
 	st=(GinStatState*)palloc( sizeof(GinStatState) );
 	memset(st,0,sizeof(GinStatState));
 	st->index = gin_index_open(
-		 makeRangeVarFromNameList(stringToQualifiedNameList(relname, "gin_stat")));
+		 makeRangeVarFromNameList(textToQualifiedNameList(name)));
 	initGinState( &st->ginstate, st->index );
 	st->tmpctx = AllocSetContextCreate(funcctx->multi_call_memory_ctx,
 									   "gin_stat_per_tuple",
 									   ALLOCSET_DEFAULT_SIZES);
 
-#if PG_VERSION_NUM >= 80400
 	if (attnum < 0 || attnum >= st->index->rd_att->natts)
 		elog(ERROR,"Wrong column's number");
 	st->attnum = attnum;
-#else
-	st->attnum = 0;
-#endif
 
 	funcctx->user_fctx = (void*)st;
 
-#if PG_VERSION_NUM >= 120000
 	tupdesc = CreateTemplateTupleDesc(2);
-#else
-	tupdesc = CreateTemplateTupleDesc(2, false);
-#endif
 	TupleDescInitEntry(tupdesc, 1, "value",
 			TS_GET_TYPEVAL(st, st->attnum, atttypid),
 			TS_GET_TYPEVAL(st, st->attnum, atttypmod),
@@ -1029,13 +854,9 @@ gin_setup_firstcall(FuncCallContext  *funcctx, text *name, int attnum) {
 #endif
 	BlessTupleDesc(tupdesc);
 
-	memset( st->nulls, ISNOTNULL, 2*sizeof(*st->nulls) );
+	memset( st->nulls, false, 2*sizeof(*st->nulls) );
 
-#if PG_VERSION_NUM >= 120000
 	funcctx->attinmeta = TupleDescGetAttInMetadata(tupdesc);
-#else
-	funcctx->slot = TupleDescGetSlot(tupdesc);
-#endif
 
 	cb = (MemoryContextCallback *) MemoryContextAlloc(funcctx->multi_call_memory_ctx, sizeof(MemoryContextCallback));
 	cb->func = gin_stat_cleanup_callback;
@@ -1043,7 +864,6 @@ gin_setup_firstcall(FuncCallContext  *funcctx, text *name, int attnum) {
 	MemoryContextRegisterResetCallback(funcctx->multi_call_memory_ctx, cb);
 
 	MemoryContextSwitchTo(oldcontext);
-	pfree(relname);
 
 	st->offset = InvalidOffsetNumber;
 	if (RelationGetNumberOfBlocks(st->index) <= GIN_ROOT_BLKNO)
@@ -1094,63 +914,41 @@ gin_close_call(FuncCallContext *funcctx) {
 static void
 processTuple( FuncCallContext  *funcctx,  GinStatState *st, IndexTuple itup ) {
 	MemoryContext		oldcontext;
-#if PG_VERSION_NUM >= 90100
 	Datum				key;
-#elif PG_VERSION_NUM < 80400
-	bool				isnull;
-#endif
 
 	oldcontext = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
 
-#if PG_VERSION_NUM >= 90100
 	key = gintuple_get_key(&st->ginstate, itup, &st->category);
 
 	if (st->category != GIN_CAT_NORM_KEY)
 		st->curval = (Datum)0;
 	else
-#endif
 	st->curval = datumCopy(
-#if PG_VERSION_NUM >= 90100
 					key,
-#elif PG_VERSION_NUM >= 80400
-					gin_index_getattr(&st->ginstate, itup),
-#else
-					index_getattr(itup, FirstOffsetNumber, st->ginstate.tupdesc, &isnull),
-#endif
 					TS_GET_TYPEVAL(st, st->attnum, attbyval),
 					TS_GET_TYPEVAL(st, st->attnum, attlen));
 	MemoryContextSwitchTo(oldcontext);
 
 	st->dvalues[0] = st->curval;
-#if PG_VERSION_NUM >= 90100
 	/* do no distiguish various null category */
-	st->nulls[0] = (st->category == GIN_CAT_NORM_KEY) ? ISNOTNULL : ISNULL;
-#endif
+	st->nulls[0] = (st->category == GIN_CAT_NORM_KEY) ? false : true;
 
 	if ( GinIsPostingTree(itup) ) {
 		BlockNumber	rootblkno = GinGetPostingTree(itup);
-#if PG_VERSION_NUM >= 90400
 		GinBtreeData	btree;
 		GinBtreeStack	*stack;
 		ItemPointerData	minItem;
 		int				nlist;
 		ItemPointer		list;
-#else
-		GinPostingTreeScan *gdi;
-		Buffer			entrybuffer;
-#endif
 		Page		page;
 		uint32		predictNumber;
 
 		LockBuffer(st->buffer, GIN_UNLOCK);
 		st->bufferIsLocked = false;
-#if PG_VERSION_NUM >= 90400
 #if PG_VERSION_NUM >= 170000
 		stack = ginScanBeginPostingTree(&btree, st->index, rootblkno);
-#elif PG_VERSION_NUM >= 90600
-		stack = ginScanBeginPostingTree(&btree, st->index, rootblkno, NULL);
 #else
-		stack = ginScanBeginPostingTree(&btree, st->index, rootblkno);
+		stack = ginScanBeginPostingTree(&btree, st->index, rootblkno, NULL);
 #endif
 		page = BufferGetPage(stack->buffer);
 		ItemPointerSetMin(&minItem);
@@ -1162,28 +960,9 @@ processTuple( FuncCallContext  *funcctx,  GinStatState *st, IndexTuple itup ) {
 			int64 totalRows = (int64) predictNumber * (int64) nlist;
 			st->dvalues[1] = Int32GetDatum( (totalRows > PG_INT32_MAX) ? PG_INT32_MAX : (int32) totalRows );
 		}
-#elif PG_VERSION_NUM >= 90100
-		gdi = ginPrepareScanPostingTree(st->index, rootblkno, TRUE);
-		entrybuffer = ginScanBeginPostingTree(gdi);
-		page = BufferGetPage(entrybuffer);
-		predictNumber = gdi->stack->predictNumber;
-		st->dvalues[1] = Int32GetDatum( predictNumber * GinPageGetOpaque(page)->maxoff );
-#else
-		gdi = prepareScanPostingTree(st->index, rootblkno, TRUE);
-		entrybuffer = scanBeginPostingTree(gdi);
-		page = BufferGetPage(entrybuffer);
-		predictNumber = gdi->stack->predictNumber;
-		st->dvalues[1] = Int32GetDatum( predictNumber * GinPageGetOpaque(page)->maxoff );
-#endif
 
-#if PG_VERSION_NUM < 90400
-		LockBuffer(entrybuffer, GIN_UNLOCK);
-		freeGinBtreeStack(gdi->stack);
-		pfree(gdi);
-#else
 		LockBuffer(stack->buffer, GIN_UNLOCK);
 		freeGinBtreeStack(stack);
-#endif
 	} else {
 		st->dvalues[1] = Int32GetDatum( GinGetNPosting(itup) );
 		LockBuffer(st->buffer, GIN_UNLOCK);
@@ -1233,28 +1012,20 @@ gin_stat(PG_FUNCTION_ARGS) {
 		page = BufferGetPage(st->buffer);
 		ituple = (IndexTuple) PageGetItem(page, PageGetItemId(page, st->offset));
 
-#if PG_VERSION_NUM >= 80400
 		if (st->attnum + 1 == gintuple_get_attrnum(&st->ginstate, ituple))
 			break;
 		if (gintuple_get_attrnum(&st->ginstate, ituple) > st->attnum + 1) {
 			gin_close_call(funcctx);
 			SRF_RETURN_DONE(funcctx);
 		}
-#else
-		break;
-#endif
 	}
 
 	processTuple( funcctx,  st, ituple );
 
 	{
 		MemoryContext oldcontext = MemoryContextSwitchTo(st->tmpctx);
-		htuple = heap_formtuple(funcctx->attinmeta->tupdesc, st->dvalues, st->nulls);
-#if PG_VERSION_NUM >= 120000
+		htuple = heap_form_tuple(funcctx->attinmeta->tupdesc, st->dvalues, st->nulls);
 		result = HeapTupleGetDatum(htuple);
-#else
-		result = TupleGetDatum(funcctx->slot, htuple);
-#endif
 		MemoryContextSwitchTo(oldcontext);
 	}
 
@@ -1263,7 +1034,6 @@ gin_stat(PG_FUNCTION_ARGS) {
 
 PG_FUNCTION_INFO_V1(gin_count_estimate);
 Datum gin_count_estimate(PG_FUNCTION_ARGS);
-#if PG_VERSION_NUM >= 80300
 Datum
 gin_count_estimate(PG_FUNCTION_ARGS) {
 	text			*name=PG_GETARG_TEXT_PP(0);
@@ -1273,14 +1043,7 @@ gin_count_estimate(PG_FUNCTION_ARGS) {
 	ScanKeyData		key;
 	List			*relname_list;
 	RangeVar		*relvar;
-#if PG_VERSION_NUM >= 80400
 	TIDBitmap		*bitmap;
-#else
-#define	MAXTIDS		1024
-	ItemPointerData	tids[MAXTIDS];
-	int32			returned_tids;
-	bool			more;
-#endif
 
 	relname_list = textToQualifiedNameList(name);
 	relvar = makeRangeVarFromNameList(relname_list);
@@ -1299,13 +1062,7 @@ gin_count_estimate(PG_FUNCTION_ARGS) {
 		elog(ERROR, "Column type is not a tsvector");
 	}
 
-#if PG_VERSION_NUM >= 80400
-	bitmap = tbm_create(work_mem * 1024L
-#if PG_VERSION_NUM >= 100000
-						, NULL
-#endif
-						);
-#endif
+	bitmap = tbm_create(work_mem * 1024L, NULL);
 
 	key.sk_flags = 0;
 	key.sk_attno = 1;
@@ -1315,31 +1072,15 @@ gin_count_estimate(PG_FUNCTION_ARGS) {
 
 	fmgr_info( F_TS_MATCH_VQ , &key.sk_func );
 
-#if PG_VERSION_NUM >= 90100
 #if PG_VERSION_NUM >= 180000
 	scan = index_beginscan_bitmap(index, SnapshotSelf, NULL, 1);
-#elif PG_VERSION_NUM >= 90400
-	scan = index_beginscan_bitmap(index, SnapshotSelf, 1);
 #else
-	scan = index_beginscan_bitmap(index, SnapshotNow, 1);
+	scan = index_beginscan_bitmap(index, SnapshotSelf, 1);
 #endif
 	index_rescan(scan, &key, 1, NULL, 0);
 
 	count = index_getbitmap(scan, bitmap);
 	tbm_free(bitmap);
-#elif PG_VERSION_NUM >= 80400
-	scan = index_beginscan_bitmap(index, SnapshotNow, 1, &key);
-
-	count = index_getbitmap(scan, bitmap);
-	tbm_free(bitmap);
-#else
-	scan = index_beginscan_multi(index, SnapshotNow, 1, &key);
-
-	do {
-		more = index_getmulti(scan, tids, MAXTIDS, &returned_tids);
-		count += returned_tids;
-	} while(more);
-#endif
 
 	index_endscan( scan );
 	gin_index_close(index);
@@ -1347,26 +1088,13 @@ gin_count_estimate(PG_FUNCTION_ARGS) {
 
 	PG_RETURN_INT64(count);
 }
-#else
-Datum
-gin_count_estimate(PG_FUNCTION_ARGS) {
-	elog(NOTICE, "Function is not working under PgSQL < 8.3");
-
-	PG_RETURN_INT64(0);
-}
-#endif
 
 PG_FUNCTION_INFO_V1(spgist_stat);
 Datum spgist_stat(PG_FUNCTION_ARGS);
 Datum
 spgist_stat(PG_FUNCTION_ARGS)
 {
-#if PG_VERSION_NUM < 90200
-	elog(NOTICE, "Function is not working under PgSQL < 9.2");
-
-	PG_RETURN_DATUM(CStringGetTextDatum("???"));
-#else
-	text	   *name = PG_GETARG_TEXT_P(0);
+	text	   *name = PG_GETARG_TEXT_PP(0);
 	RangeVar   *relvar;
 	Relation	index;
 	BlockNumber blkno;
@@ -1396,11 +1124,9 @@ spgist_stat(PG_FUNCTION_ARGS)
 	relvar = makeRangeVarFromNameList(textToQualifiedNameList(name));
 	index = relation_openrv(relvar, AccessShareLock);
 
-#if PG_VERSION_NUM >= 110000
 	if (index->rd_rel->relkind == RELKIND_PARTITIONED_INDEX)
 		elog(ERROR, "\"%s\" is a partitioned index; inspect individual partition indexes instead",
 			 RelationGetRelationName(index));
-#endif
 
 	if (!IS_INDEX(index) || !IS_SPGIST(index))
 		elog(ERROR, "relation \"%s\" is not an SPGiST index",
@@ -1538,10 +1264,7 @@ spgist_stat(PG_FUNCTION_ARGS)
 
 	PG_FREE_IF_COPY(name, 0);
 	PG_RETURN_DATUM(CStringGetTextDatum(res));
-#endif
 }
-
-#if PG_VERSION_NUM >= 90200
 
 typedef struct SPGistPrintStackElem {
 	ItemPointerData		iptr;
@@ -1553,11 +1276,7 @@ typedef struct SPGistPrint {
 	SpGistState	state;
 	Relation	index;
 	Datum		dvalues[8 /* see CreateTemplateTupleDesc call */];
-#if PG_VERSION_NUM >= 110000
 	bool			nulls[8];
-#else
-	char			nulls[8];
-#endif
 	List		*stack;
 	MemoryContext	tmpctx;
 } SPGistPrint;
@@ -1640,18 +1359,12 @@ close_spgist_print(SPGistPrint *prst) {
 		prst->index = NULL;
 	}
 }
-#endif
 
 PG_FUNCTION_INFO_V1(spgist_print);
 Datum spgist_print(PG_FUNCTION_ARGS);
 Datum
 spgist_print(PG_FUNCTION_ARGS)
 {
-#if PG_VERSION_NUM < 90200
-	elog(NOTICE, "Function is not working under PgSQL < 9.2");
-
-	PG_RETURN_DATUM(CStringGetTextDatum("???"));
-#else
 	FuncCallContext			*funcctx;
 	SPGistPrint				*prst;
 	SPGistPrintStackElem	*s;
@@ -1660,7 +1373,7 @@ spgist_print(PG_FUNCTION_ARGS)
 	MemoryContext			oldcontext;
 
 	if (SRF_IS_FIRSTCALL()) {
-		text			*name=PG_GETARG_TEXT_P(0);
+		text			*name=PG_GETARG_TEXT_PP(0);
 		RangeVar		*relvar;
 		Relation		index;
 		ItemPointerData	ipd;
@@ -1670,14 +1383,12 @@ spgist_print(PG_FUNCTION_ARGS)
 		funcctx = SRF_FIRSTCALL_INIT();
 		gevel_require_superuser();
 
-	relvar = makeRangeVarFromNameList(textToQualifiedNameList(name));
+		relvar = makeRangeVarFromNameList(textToQualifiedNameList(name));
 		index = relation_openrv(relvar, AccessShareLock);
 
-#if PG_VERSION_NUM >= 110000
 		if (index->rd_rel->relkind == RELKIND_PARTITIONED_INDEX)
 			elog(ERROR, "\"%s\" is a partitioned index; inspect individual partition indexes instead",
 				 RelationGetRelationName(index));
-#endif
 
 		if (!IS_INDEX(index) || !IS_SPGIST(index))
 			elog(ERROR, "relation \"%s\" is not an SPGiST index",
@@ -1698,11 +1409,7 @@ spgist_print(PG_FUNCTION_ARGS)
 			Oid labelType = prst->state.attLabelType.type;
 			Oid leafType = resolve_spgist_type(index, &prst->state.attLeafType);
 
-#if PG_VERSION_NUM >= 120000
 			tupdesc = CreateTemplateTupleDesc(3 /* types */ + 1 /* level */ + 1 /* nlabel */ +  2 /* tids */ + 1);
-#else
-			tupdesc = CreateTemplateTupleDesc(3 /* types */ + 1 /* level */ + 1 /* nlabel */ +  2 /* tids */ + 1, false);
-#endif
 			TupleDescInitEntry(tupdesc, 1, "tid", TIDOID, -1, 0);
 			TupleDescInitEntry(tupdesc, 2, "allthesame", BOOLOID, -1, 0);
 			TupleDescInitEntry(tupdesc, 3, "node", INT4OID, -1, 0);
@@ -1722,9 +1429,6 @@ spgist_print(PG_FUNCTION_ARGS)
 		BlessTupleDesc(tupdesc);
 
 		funcctx->attinmeta = TupleDescGetAttInMetadata(tupdesc);
-#if PG_VERSION_NUM < 120000
-		funcctx->slot = TupleDescGetSlot(tupdesc);
-#endif
 
 		funcctx->user_fctx = (void*)prst;
 
@@ -1840,21 +1544,21 @@ next:
 			tid = palloc(sizeof(ItemPointerData));
 			*tid = s->iptr;
 			prst->dvalues[0] = PointerGetDatum(tid);
-			prst->nulls[0] = ISNOTNULL;
-			prst->nulls[1] = ISNULL;
-			prst->nulls[2] = ISNULL;
+			prst->nulls[0] = false;
+			prst->nulls[1] = true;
+			prst->nulls[2] = true;
 			prst->dvalues[3]  = Int32GetDatum(s->level);
-			prst->nulls[3] = ISNOTNULL;
-			prst->nulls[4] = ISNULL;
-			prst->nulls[5] = ISNULL;
-			prst->nulls[6] = ISNULL;
+			prst->nulls[3] = false;
+			prst->nulls[4] = true;
+			prst->nulls[5] = true;
+			prst->nulls[6] = true;
 			if (SpGistPageStoresNulls(page) || prst->state.attLeafType.type == VOIDOID) {
 				prst->dvalues[7] = (Datum) 0;
-				prst->nulls[7] = ISNULL;
+				prst->nulls[7] = true;
 			} else {
 				prst->dvalues[7] = safe_spgist_datum(SGLTDATUM(leafTuple, &prst->state),
 													 &prst->state.attLeafType);
-				prst->nulls[7] = ISNOTNULL;
+				prst->nulls[7] = false;
 			}
 
 			MemoryContextSwitchTo(oldcontext);
@@ -1881,30 +1585,30 @@ next:
 			tid = palloc(sizeof(ItemPointerData));
 			*tid = s->iptr;
 			prst->dvalues[0] = PointerGetDatum(tid);
-			prst->nulls[0] = ISNOTNULL;
+			prst->nulls[0] = false;
 			prst->dvalues[1] = BoolGetDatum(innerTuple->allTheSame);
-			prst->nulls[1] = ISNOTNULL;
+			prst->nulls[1] = false;
 			prst->dvalues[2] = Int32GetDatum(i);
-			prst->nulls[2] = ISNOTNULL;
+			prst->nulls[2] = false;
 			prst->dvalues[3]  = Int32GetDatum(s->level);
-			prst->nulls[3] = ISNOTNULL;
+			prst->nulls[3] = false;
 			tid = palloc(sizeof(ItemPointerData));
 			*tid = node->t_tid;
 			prst->dvalues[4] = PointerGetDatum(tid);
-			prst->nulls[4] = ISNOTNULL;
+			prst->nulls[4] = false;
 			if (innerTuple->prefixSize > 0) {
 				prst->dvalues[5]  = safe_spgist_datum(SGITDATUM(innerTuple, &prst->state),
 													  &prst->state.attPrefixType);
-				prst->nulls[5] = ISNOTNULL;
+				prst->nulls[5] = false;
 			} else
-				prst->nulls[5] = ISNULL;
+				prst->nulls[5] = true;
 			if (!innerTuple->allTheSame && OidIsValid(prst->state.config.labelType) && prst->state.config.labelType != VOIDOID && !IndexTupleHasNulls(node)) {
 				prst->dvalues[6]  = safe_spgist_datum(SGNTDATUM(node, &prst->state),
 													  &prst->state.attLabelType);
-				prst->nulls[6] = ISNOTNULL;
+				prst->nulls[6] = false;
 			} else
-				prst->nulls[6] = ISNULL;
-			prst->nulls[7] = ISNULL;
+				prst->nulls[6] = true;
+			prst->nulls[7] = true;
 
 			MemoryContextSwitchTo(oldcontext);
 
@@ -1922,17 +1626,12 @@ next:
 
 	{
 		MemoryContext tupcontext = MemoryContextSwitchTo(prst->tmpctx);
-		htuple = heap_formtuple(funcctx->attinmeta->tupdesc, prst->dvalues, prst->nulls);
-#if PG_VERSION_NUM >= 120000
+		htuple = heap_form_tuple(funcctx->attinmeta->tupdesc, prst->dvalues, prst->nulls);
 		result = HeapTupleGetDatum(htuple);
-#else
-		result = TupleGetDatum(funcctx->slot, htuple);
-#endif
 		MemoryContextSwitchTo(tupcontext);
 	}
 
 	SRF_RETURN_NEXT(funcctx, result);
-#endif
 }
 
 PG_FUNCTION_INFO_V1(gin_statpage);
@@ -1940,21 +1639,14 @@ Datum gin_statpage(PG_FUNCTION_ARGS);
 Datum
 gin_statpage(PG_FUNCTION_ARGS)
 {
-#if PG_VERSION_NUM < 90400
-	elog(NOTICE, "Function is not working under PgSQL < 9.4");
-
-	PG_RETURN_DATUM(CStringGetTextDatum("???"));
-#else
-	text	   *name = PG_GETARG_TEXT_P(0);
+	text	   *name = PG_GETARG_TEXT_PP(0);
 	RangeVar   *relvar;
 	Relation	index;
 	BlockNumber blkno;
 	char		res[1024];
 	uint32		totalPages,
-#if PG_VERSION_NUM >= 100000
 				deletedPages = 0,
 				emptyDataPages = 0,
-#endif
 				pendingPages = 0,
 				entryPages = 0,
 				dataPages = 0,
@@ -1981,11 +1673,9 @@ gin_statpage(PG_FUNCTION_ARGS)
 	relvar = makeRangeVarFromNameList(textToQualifiedNameList(name));
 	index = relation_openrv(relvar, AccessShareLock);
 
-#if PG_VERSION_NUM >= 110000
 	if (index->rd_rel->relkind == RELKIND_PARTITIONED_INDEX)
 		elog(ERROR, "\"%s\" is a partitioned index; inspect individual partition indexes instead",
 			 RelationGetRelationName(index));
-#endif
 
 	if (index->rd_rel->relkind != RELKIND_INDEX ||
 			index->rd_rel->relam != GIN_AM_OID)
@@ -1999,10 +1689,8 @@ gin_statpage(PG_FUNCTION_ARGS)
 		index_close(index, AccessShareLock);
 		snprintf(res, sizeof(res),
 				 "totalPages:            0\n"
-#if PG_VERSION_NUM >= 100000
 				 "deletedPages:          0\n"
 				 "emptyDataPages:        0\n"
-#endif
 				 "pendingPages:          0\n"
 				 "dataPages:             0\n"
 				 "dataInnerPages:        0\n"
@@ -2043,15 +1731,11 @@ gin_statpage(PG_FUNCTION_ARGS)
 		{
 			/* Uninitialized page */
 		}
-		else
-#if PG_VERSION_NUM >= 100000
-		if (GinPageIsDeleted(page))
+		else if (GinPageIsDeleted(page))
 		{
 			deletedPages++;
 		}
-		else
-#endif
-		if (GinPageIsList(page))
+		else if (GinPageIsList(page))
 		{
 			pendingPages++;
 		}
@@ -2157,10 +1841,8 @@ gin_statpage(PG_FUNCTION_ARGS)
 
 	snprintf(res, sizeof(res),
 			 "totalPages:            %u\n"
-#if PG_VERSION_NUM >= 100000
 			 "deletedPages:          %u\n"
 			 "emptyDataPages:        %u\n"
-#endif
 			 "pendingPages:          %u\n"
 			 "dataPages:             %u\n"
 			 "dataInnerPages:        %u\n"
@@ -2180,10 +1862,8 @@ gin_statpage(PG_FUNCTION_ARGS)
 			 "entryPostingCount:     " UINT64_FORMAT "\n"
 			 "entryAttrSize:         " UINT64_FORMAT "\n",
 			 totalPages,
-#if PG_VERSION_NUM >= 100000
 			 deletedPages,
 			 emptyDataPages,
-#endif
 			 pendingPages,
 			 dataPages,
 			 dataInnerPages,
@@ -2206,10 +1886,8 @@ gin_statpage(PG_FUNCTION_ARGS)
 
 	PG_FREE_IF_COPY(name, 0);
 	PG_RETURN_DATUM(CStringGetTextDatum(res));
-#endif
 }
 
-#if PG_VERSION_NUM >= 120000
 typedef enum {stat, print} TreeCond;
 typedef struct
 {
@@ -2280,7 +1958,6 @@ btree_deep_search(Relation rel, int level,
 					iid = PageGetItemId(page, i);
 					if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
 						continue;
-#if PG_VERSION_NUM >= 130000
 					itup = (IndexTuple) PageGetItem(page, iid);
 					if (BTreeTupleIsPosting(itup))
 					{
@@ -2288,7 +1965,6 @@ btree_deep_search(Relation rel, int level,
 						dataTuples += extra;
 						btreeIdxInfo->idxStat.numtuple += extra;
 					}
-#endif
 				}
 				btreeIdxInfo->idxStat.numleaftuple += dataTuples;
 			}
@@ -2777,9 +2453,9 @@ btree_print(PG_FUNCTION_ARGS)
 		oldcontext = MemoryContextSwitchTo(st->tmpctx);
 
 		st->dvalues[0] = Int32GetDatum(current_level);
-		st->nulls[0] = ISNOTNULL;
+		st->nulls[0] = false;
 		st->dvalues[1] = BoolGetDatum(true);
-		st->nulls[1] = ISNOTNULL;
+		st->nulls[1] = false;
 
 		for (i = 2; i < funcctx->attinmeta->tupdesc->natts; i++)
 		{
@@ -2788,7 +2464,7 @@ btree_print(PG_FUNCTION_ARGS)
 			if (i - 1 > tup_natts)
 			{
 				st->dvalues[i] = (Datum) 0;
-				st->nulls[i] = ISNULL;
+				st->nulls[i] = true;
 			}
 			else
 			{
@@ -2796,14 +2472,14 @@ btree_print(PG_FUNCTION_ARGS)
 				if (isnull)
 				{
 					st->dvalues[i] = (Datum) 0;
-					st->nulls[i] = ISNULL;
+					st->nulls[i] = true;
 				}
 				else
 				{
 					/* Fix 5: detoast & safe copy into tmpctx */
 					Form_pg_attribute att = INDEX_GET_ATTR(st->index, i - 2);
 					st->dvalues[i] = safe_index_datum(val, att);
-					st->nulls[i] = ISNOTNULL;
+					st->nulls[i] = false;
 				}
 			}
 		}
@@ -2818,12 +2494,8 @@ btree_print(PG_FUNCTION_ARGS)
 		if (!isLeaf && BlockNumberIsValid(downlink))
 			pushBtPPage(funcctx, downlink, current_level + 1);
 
-		htuple = heap_formtuple(funcctx->attinmeta->tupdesc, st->dvalues, st->nulls);
-#if PG_VERSION_NUM >= 120000
+		htuple = heap_form_tuple(funcctx->attinmeta->tupdesc, st->dvalues, st->nulls);
 		result = HeapTupleGetDatum(htuple);
-#else
-		result = TupleGetDatum(funcctx->slot, htuple);
-#endif
 
 		MemoryContextSwitchTo(oldcontext);
 
@@ -3096,4 +2768,3 @@ brin_print(PG_FUNCTION_ARGS)
 	SET_VARSIZE(out, ptr - ((char*)out));
 	PG_RETURN_POINTER(out);
 }
-#endif
