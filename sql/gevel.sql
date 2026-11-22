@@ -524,6 +524,70 @@ FROM spgist_print('idx_test_spgist_ats'::regclass)
   AS t(tid tid, allthesame bool, node int, level int, tid_pointer tid, prefix point, label int, leaf point, payload text);
 DROP TABLE test_spgist_ats;
 
+-- GiST multirange_ops (ANYRANGEOID -> concrete range type), including expression index
+CREATE TABLE test_gist_mr (mr int4multirange, r int4range);
+INSERT INTO test_gist_mr
+SELECT int4multirange(int4range(g, g + 2)), int4range(g, g + 2)
+FROM generate_series(1, 20) g;
+INSERT INTO test_gist_mr VALUES (NULL, NULL);
+CREATE INDEX idx_test_gist_mr ON test_gist_mr USING gist (mr);
+CREATE INDEX idx_test_gist_mr_expr ON test_gist_mr USING gist ((int4multirange(r)) multirange_ops);
+SELECT count(*) FILTER (WHERE valid) = 21 AS mr_print_ok,
+       count(*) FILTER (WHERE valid AND r IS NOT NULL) = 20 AS mr_nonnull_ok,
+       min(lower(r)) = 1 AS mr_min_ok,
+       max(upper(r)) = 22 AS mr_max_ok
+FROM gist_print('idx_test_gist_mr'::regclass) AS t(level int, valid bool, r int4range);
+SELECT count(*) FILTER (WHERE valid) = 21 AS mr_expr_print_ok,
+       count(*) FILTER (WHERE valid AND r IS NOT NULL) = 20 AS mr_expr_nonnull_ok
+FROM gist_print('idx_test_gist_mr_expr'::regclass) AS t(level int, valid bool, r int4range);
+SELECT (SELECT gist_print('idx_test_gist_mr'::regclass) LIMIT 1) IS DISTINCT FROM NULL AS mr_projectset_ok;
+DROP TABLE test_gist_mr;
+
+-- GiST LP_DEAD leaf tuple key and INCLUDE preservation
+CREATE TABLE test_gist_dead (b box, payload text) WITH (autovacuum_enabled = off);
+INSERT INTO test_gist_dead
+SELECT box(point(g, g), point(g + 1, g + 1)), 'row_' || g
+FROM generate_series(1, 500) g;
+CREATE INDEX idx_test_gist_dead ON test_gist_dead USING gist (b) INCLUDE (payload);
+DELETE FROM test_gist_dead WHERE b && box(point(0, 0), point(200, 200));
+BEGIN;
+SET LOCAL enable_seqscan = off;
+SET LOCAL enable_bitmapscan = off;
+SELECT count(ctid) FROM test_gist_dead WHERE b && box(point(0, 0), point(200, 200));
+COMMIT;
+WITH st AS (
+  SELECT invalid_tuples, leaf_tuples
+  FROM gist_stat_record('idx_test_gist_dead'::regclass)
+),
+pr AS (
+  SELECT count(*) FILTER (WHERE NOT valid) AS dead_rows,
+         count(*) FILTER (WHERE NOT valid AND b IS NOT NULL AND payload IS NOT NULL) AS dead_with_attrs
+  FROM gist_print('idx_test_gist_dead'::regclass)
+    AS t(level int, valid bool, b box, payload text)
+)
+SELECT st.invalid_tuples > 0 AS has_invalid,
+       st.leaf_tuples = 500 AS leaf_count_ok,
+       pr.dead_rows = st.invalid_tuples AS dead_matches_stat,
+       pr.dead_with_attrs = st.invalid_tuples AS dead_preserves_key_and_include
+FROM st, pr;
+DROP TABLE test_gist_dead;
+
+-- Multi-column GiST with mixed NULL keys and INCLUDE
+CREATE TABLE test_gist_multi_null (b box, r int4range, payload text);
+INSERT INTO test_gist_multi_null VALUES
+  (box(point(0, 0), point(1, 1)), '[1,5)', 'both'),
+  (NULL, '[10,20)', 'null_b'),
+  (box(point(3, 3), point(4, 4)), NULL, 'null_r'),
+  (NULL, NULL, 'both_null');
+CREATE INDEX idx_test_gist_multi_null ON test_gist_multi_null USING gist (b, r) INCLUDE (payload);
+SELECT levels, pages, leaf_pages, tuples, invalid_tuples, leaf_tuples
+FROM gist_stat_record('idx_test_gist_multi_null'::regclass);
+SELECT level, valid, b, r, payload
+FROM gist_print('idx_test_gist_multi_null'::regclass)
+  AS t(level int, valid bool, b box, r int4range, payload text)
+ORDER BY payload;
+DROP TABLE test_gist_multi_null;
+
 -- ================================================================
 -- 9. Teardown
 -- ================================================================

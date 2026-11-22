@@ -53,6 +53,8 @@ All inspection functions accept either `text` (qualified relation name) or `regc
 
 Each `*_stat` / `gin_statpage` function also has a structured tabular `*_stat_record` variant that returns typed columns and automatically expands partitioned indexes across their leaf partitions.
 
+Note that `gist_stat`/`gist_stat_record` and `btree_stat`/`btree_stat_record` report live reachable tree pages (excluding `VACUUM`-deleted pages awaiting reuse; compare with `pg_relation_size()`), and `gist_print` resolves polymorphic `multirange_ops` keys to their concrete range type.
+
 ### GiST
 ```sql
 SELECT gist_stat('my_gist_idx'::regclass);
