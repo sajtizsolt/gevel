@@ -380,6 +380,150 @@ INSERT INTO test_gin_phrase VALUES (to_tsvector('english', 'quick brown fox'));
 SELECT gin_count_estimate('idx_test_gin_phrase'::regclass, to_tsquery('english', 'quick <-> brown')) >= 1 AS gin_pending_phrase_ok;
 DROP TABLE test_gin_phrase;
 
+-- BRIN unsummarized ranges (middle desummarized + trailing insert) and post-inspection index scan
+CREATE TABLE test_brin_unsumm (id int, pad text) WITH (autovacuum_enabled = off);
+INSERT INTO test_brin_unsumm SELECT g, repeat('x', 200) FROM generate_series(1, 300) g;
+CREATE INDEX idx_test_brin_unsumm ON test_brin_unsumm USING brin (id) WITH (pages_per_range = 1);
+SELECT brin_desummarize_range('idx_test_brin_unsumm', 1);
+INSERT INTO test_brin_unsumm SELECT g, repeat('x', 200) FROM generate_series(301, 450) g;
+SELECT unsummarized_ranges >= 2 AS brin_unsumm_stat_rec_ok,
+       regular_pages >= 1 AS brin_reg_pages_ok
+FROM brin_stat_record('idx_test_brin_unsumm'::regclass);
+SELECT count(*) FILTER (WHERE NOT summarized) >= 2 AS brin_unsumm_print_rec_ok,
+       count(*) FILTER (WHERE summarized) >= 1 AS brin_summ_print_rec_ok
+FROM brin_print_record('idx_test_brin_unsumm'::regclass);
+SELECT brin_stat('idx_test_brin_unsumm'::regclass) LIKE '%Number of unsummarized ranges:%' AS brin_stat_ok,
+       brin_print('idx_test_brin_unsumm'::regclass) LIKE '%summarized: no%' AS brin_print_ok;
+BEGIN;
+SET LOCAL enable_seqscan = off;
+SELECT count(*) >= 1 AS brin_scan_after_inspect_ok FROM test_brin_unsumm WHERE id = 50;
+COMMIT;
+DROP TABLE test_brin_unsumm;
+
+-- BRIN diverse opclasses: minmax_multi_ops, bloom_ops, range_inclusion_ops, all nulls, has nulls
+CREATE TABLE test_brin_opclasses (
+  a int,
+  b int,
+  r int4range,
+  all_null int,
+  has_null int
+) WITH (autovacuum_enabled = off);
+INSERT INTO test_brin_opclasses VALUES
+  (1, 10, '[1,5)', NULL, 100),
+  (2, 20, 'empty'::int4range, NULL, NULL),
+  (3, 30, '[10,20)', NULL, 200);
+CREATE INDEX idx_brin_mm ON test_brin_opclasses USING brin (a int4_minmax_multi_ops);
+CREATE INDEX idx_brin_bloom ON test_brin_opclasses USING brin (b int4_bloom_ops);
+CREATE INDEX idx_brin_rng ON test_brin_opclasses USING brin (r range_inclusion_ops);
+CREATE INDEX idx_brin_nulls ON test_brin_opclasses USING brin (all_null, has_null);
+SELECT relid, revmap_pages, unsummarized_ranges, regular_pages, tuples, used_space > 0 AS has_used_space
+FROM brin_stat_record('idx_brin_mm'::regclass);
+SELECT start_block, end_block, summarized, placeholder, empty_range, "values"
+FROM brin_print_record('idx_brin_mm'::regclass);
+SELECT relid, revmap_pages, unsummarized_ranges, regular_pages, tuples, used_space > 0 AS has_used_space
+FROM brin_stat_record('idx_brin_bloom'::regclass);
+SELECT start_block, end_block, summarized, placeholder, empty_range, "values" LIKE '{[{mode: hashed%nbits_set:%}]}' AS bloom_values_ok
+FROM brin_print_record('idx_brin_bloom'::regclass);
+SELECT relid, revmap_pages, unsummarized_ranges, regular_pages, tuples, used_space > 0 AS has_used_space
+FROM brin_stat_record('idx_brin_rng'::regclass);
+SELECT start_block, end_block, summarized, placeholder, empty_range, "values"
+FROM brin_print_record('idx_brin_rng'::regclass);
+SELECT relid, revmap_pages, unsummarized_ranges, regular_pages, tuples, used_space > 0 AS has_used_space
+FROM brin_stat_record('idx_brin_nulls'::regclass);
+SELECT start_block, end_block, summarized, placeholder, empty_range, "values"
+FROM brin_print_record('idx_brin_nulls'::regclass);
+DROP TABLE test_brin_opclasses;
+
+-- Target-list ProjectSet early termination (LIMIT 1) across GIN, GiST, B-Tree, and SP-GiST
+SELECT (SELECT gin_stat('idx_test_gin_ts') LIMIT 1) IS DISTINCT FROM NULL AS gin_ts_projectset_ok;
+SELECT (SELECT gin_stat('idx_test_gin_arr') LIMIT 1) IS DISTINCT FROM NULL AS gin_arr_projectset_ok;
+SELECT (SELECT gist_print('idx_test_gist') LIMIT 1) IS DISTINCT FROM NULL AS gist_projectset_ok;
+SELECT (SELECT btree_print('idx_test_btree') LIMIT 1) IS DISTINCT FROM NULL AS btree_projectset_ok;
+SELECT (SELECT spgist_print('idx_test_spgist') LIMIT 1) IS DISTINCT FROM NULL AS spgist_projectset_ok;
+
+-- PL/pgSQL SRF loop aborted by RAISE EXCEPTION inside EXCEPTION WHEN OTHERS
+DO $$
+DECLARE r record;
+BEGIN
+  BEGIN
+    FOR r IN SELECT * FROM gin_stat('idx_test_gin_arr') AS t(val int, nrow int) LOOP
+      RAISE EXCEPTION 'abort gin_stat';
+    END LOOP;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'Caught SRF abort: %', SQLERRM;
+  END;
+  BEGIN
+    FOR r IN SELECT * FROM gist_print('idx_test_gist') AS t(level int, valid bool, b box) LOOP
+      RAISE EXCEPTION 'abort gist_print';
+    END LOOP;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'Caught SRF abort: %', SQLERRM;
+  END;
+  BEGIN
+    FOR r IN SELECT * FROM btree_print('idx_test_btree') AS t(level int, valid bool, id int, val text) LOOP
+      RAISE EXCEPTION 'abort btree_print';
+    END LOOP;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'Caught SRF abort: %', SQLERRM;
+  END;
+  BEGIN
+    FOR r IN SELECT * FROM spgist_print('idx_test_spgist')
+      AS t(tid tid, allthesame bool, node int, level int, tid_pointer tid, prefix point, label int, leaf point) LOOP
+      RAISE EXCEPTION 'abort spgist_print';
+    END LOOP;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'Caught SRF abort: %', SQLERRM;
+  END;
+END $$;
+
+-- Multi-column GIN binary search on multi-level entry tree
+CREATE TABLE test_gin_bsearch (c0 text[], c1 int[]);
+INSERT INTO test_gin_bsearch
+SELECT ARRAY['k_' || lpad(g::text, 4, '0')], ARRAY[g % 3]
+FROM generate_series(1, 1500) g;
+CREATE INDEX idx_test_gin_bsearch ON test_gin_bsearch USING gin (c0, c1);
+SELECT entry_pages > 1 AS gin_bsearch_multi_entry_ok
+FROM gin_statpage_record('idx_test_gin_bsearch'::regclass);
+SELECT val, nrow
+FROM gin_stat('idx_test_gin_bsearch'::regclass, 1) AS t(val int, nrow int)
+ORDER BY val;
+DROP TABLE test_gin_bsearch;
+
+-- B-Tree LP_DEAD posting list accounting in btree_stat_record and btree_print
+CREATE TABLE test_btree_dead (k int) WITH (autovacuum_enabled = off);
+INSERT INTO test_btree_dead SELECT 1 FROM generate_series(1, 20);
+INSERT INTO test_btree_dead SELECT 2 FROM generate_series(1, 5);
+CREATE INDEX idx_test_btree_dead ON test_btree_dead USING btree (k);
+DELETE FROM test_btree_dead WHERE k = 1;
+BEGIN;
+SET LOCAL enable_seqscan = off;
+SET LOCAL enable_bitmapscan = off;
+SELECT count(*) FROM test_btree_dead WHERE k = 1;
+COMMIT;
+SELECT tuples, invalid_tuples, leaf_tuples
+FROM btree_stat_record('idx_test_btree_dead'::regclass);
+SELECT valid, count(*)
+FROM btree_print('idx_test_btree_dead'::regclass) AS t(level int, valid bool, k int)
+GROUP BY valid
+ORDER BY valid;
+DROP TABLE test_btree_dead;
+
+-- SP-GiST allTheSame inner node + NULL key with covering INCLUDE column
+CREATE TABLE test_spgist_ats (p point, payload text);
+INSERT INTO test_spgist_ats SELECT point(1, 1), 'v' || g FROM generate_series(1, 300) g;
+INSERT INTO test_spgist_ats VALUES (NULL, 'null_row');
+CREATE INDEX idx_test_spgist_ats ON test_spgist_ats USING spgist (p) INCLUDE (payload);
+SELECT inner_all_the_same > 0 AS spgist_ats_inner_ok,
+       leaf_tuples = 301 AS spgist_ats_leaves_ok
+FROM spgist_stat_record('idx_test_spgist_ats'::regclass);
+SELECT count(*) FILTER (WHERE allthesame) > 0 AS spgist_ats_print_inner_ok,
+       count(*) FILTER (WHERE tid_pointer IS NULL) = 301 AS spgist_ats_print_leaves_ok,
+       count(*) FILTER (WHERE tid_pointer IS NULL AND leaf IS NULL AND payload = 'null_row') = 1 AS spgist_ats_null_inc_ok,
+       count(*) FILTER (WHERE tid_pointer IS NULL AND leaf::text = '(1,1)' AND payload LIKE 'v%') = 300 AS spgist_ats_key_inc_ok
+FROM spgist_print('idx_test_spgist_ats'::regclass)
+  AS t(tid tid, allthesame bool, node int, level int, tid_pointer tid, prefix point, label int, leaf point, payload text);
+DROP TABLE test_spgist_ats;
+
 -- ================================================================
 -- 9. Teardown
 -- ================================================================
