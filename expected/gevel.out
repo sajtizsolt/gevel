@@ -20,8 +20,8 @@ SELECT gist_stat('idx_test_gist');
  Number of tuples:          2         +
  Number of invalid tuples:  0         +
  Number of leaf tuples:     2         +
- Total size of tuples:      100 bytes +
- Total size of leaf tuples: 100 bytes +
+ Total size of tuples:      88 bytes  +
+ Total size of leaf tuples: 88 bytes  +
  Total size of index:       8192 bytes+
  
 (1 row)
@@ -29,14 +29,14 @@ SELECT gist_stat('idx_test_gist');
 SELECT gist_tree('idx_test_gist');
                                        gist_tree                                        
 ----------------------------------------------------------------------------------------
- 0(l:0) blk: 0 numTuple: 2 free: 8060b(1.23%) rightlink:4294967295 (InvalidBlockNumber)+
+ 0(l:0) blk: 0 numTuple: 2 free: 8060b(1.08%) rightlink:4294967295 (InvalidBlockNumber)+
  
 (1 row)
 
 SELECT gist_tree('idx_test_gist', 1);
                                        gist_tree                                        
 ----------------------------------------------------------------------------------------
- 0(l:0) blk: 0 numTuple: 2 free: 8060b(1.23%) rightlink:4294967295 (InvalidBlockNumber)+
+ 0(l:0) blk: 0 numTuple: 2 free: 8060b(1.08%) rightlink:4294967295 (InvalidBlockNumber)+
  
 (1 row)
 
@@ -66,8 +66,8 @@ SELECT btree_stat('idx_test_btree');
  Number of tuples:          3         +
  Number of invalid tuples:  0         +
  Number of leaf tuples:     3         +
- Total size of tuples:      128 bytes +
- Total size of leaf tuples: 128 bytes +
+ Total size of tuples:      84 bytes  +
+ Total size of leaf tuples: 84 bytes  +
  Total size of index:       8192 bytes+
  
 (1 row)
@@ -110,8 +110,8 @@ SELECT btree_stat('idx_test_btree_inc');
  Number of tuples:          2         +
  Number of invalid tuples:  0         +
  Number of leaf tuples:     2         +
- Total size of tuples:      100 bytes +
- Total size of leaf tuples: 100 bytes +
+ Total size of tuples:      56 bytes  +
+ Total size of leaf tuples: 56 bytes  +
  Total size of index:       8192 bytes+
  
 (1 row)
@@ -363,10 +363,9 @@ SELECT brin_stat('idx_test_brin');
 (1 row)
 
 SELECT brin_print('idx_test_brin');
-               brin_print               
-----------------------------------------
- Start block: 0; end block: 0          +
- Heap block: 0; offset: 100, free: 4564+
+                                                        brin_print                                                         
+---------------------------------------------------------------------------------------------------------------------------
+ Start block: 0; end block: 0; summarized: yes; tid: (2,1); size: 16; placeholder: false; empty: false; values: {[1, 100]}+
  
 (1 row)
 
@@ -388,8 +387,8 @@ SELECT gist_stat('idx_empty_gist');
  Number of tuples:          0         +
  Number of invalid tuples:  0         +
  Number of leaf tuples:     0         +
- Total size of tuples:      12 bytes  +
- Total size of leaf tuples: 12 bytes  +
+ Total size of tuples:      0 bytes   +
+ Total size of leaf tuples: 0 bytes   +
  Total size of index:       8192 bytes+
  
 (1 row)
@@ -397,7 +396,7 @@ SELECT gist_stat('idx_empty_gist');
 SELECT gist_tree('idx_empty_gist');
                                        gist_tree                                        
 ----------------------------------------------------------------------------------------
- 0(l:0) blk: 0 numTuple: 0 free: 8148b(0.15%) rightlink:4294967295 (InvalidBlockNumber)+
+ 0(l:0) blk: 0 numTuple: 0 free: 8148b(0.00%) rightlink:4294967295 (InvalidBlockNumber)+
  
 (1 row)
 
@@ -600,11 +599,11 @@ SELECT btree_stat('idx_test_btree_multi');
  Number of levels:          2          +
  Number of pages:           4          +
  Number of leaf pages:      3          +
- Number of tuples:          1005       +
+ Number of tuples:          1003       +
  Number of invalid tuples:  0          +
  Number of leaf tuples:     1000       +
- Total size of tuples:      20268 bytes+
- Total size of leaf tuples: 20172 bytes+
+ Total size of tuples:      20092 bytes+
+ Total size of leaf tuples: 20040 bytes+
  Total size of index:       32768 bytes+
  
 (1 row)

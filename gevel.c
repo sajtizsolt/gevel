@@ -33,11 +33,18 @@
 #include "nodes/tidbitmap.h"
 #include "catalog/pg_type.h"
 #include "access/relscan.h"
+#include "access/skey.h"
 #include "access/nbtree.h"
 #include "access/brin.h"
+#include "access/brin_internal.h"
 #include "access/brin_revmap.h"
 #include "access/brin_page.h"
 #include "access/brin_tuple.h"
+#include "catalog/pg_inherits.h"
+#include "lib/stringinfo.h"
+#include "nodes/bitmapset.h"
+#include "storage/bufmgr.h"
+#include "utils/typcache.h"
 
 #if PG_VERSION_NUM >= 170000
 #define GEVEL_BRIN_REVMAP_INIT(index, ppr) brinRevmapInitialize(index, ppr)
@@ -49,10 +56,8 @@
 	brinGetTupleForHeapBlock(revmap, blk, pbuf, poff, psize, lock, NULL)
 #endif
 
-#ifdef PAGESIZE
-#undef PAGESIZE
-#endif
-#define PAGESIZE	(BLCKSZ - MAXALIGN(sizeof(PageHeaderData) + sizeof(ItemIdData)))
+#define GIST_USABLE_PAGESIZE  (BLCKSZ - SizeOfPageHeaderData - MAXALIGN(sizeof(GISTPageOpaqueData)))
+#define BTREE_USABLE_PAGESIZE (BLCKSZ - SizeOfPageHeaderData - MAXALIGN(sizeof(BTPageOpaqueData)))
 
 #define INDEX_GET_ATTR(r, i)	TupleDescAttr((r)->rd_att, (i))
 
@@ -146,7 +151,7 @@ checkOpenedRelation(Relation r, Oid PgAmOid) {
 }
 
 static void
-gist_dumptree(Relation r, int level, BlockNumber blk, OffsetNumber coff, IdxInfo *info) {
+gist_dumptree(Relation r, int level, BlockNumber blk, OffsetNumber coff, IdxInfo *info, Bitmapset **visited) {
 	Buffer		buffer;
 	Page		page;
 	IndexTuple	which;
@@ -154,9 +159,18 @@ gist_dumptree(Relation r, int level, BlockNumber blk, OffsetNumber coff, IdxInfo
 	OffsetNumber i,
 				maxoff;
 	char	   *pred;
+	int			exactFree;
+	int			used;
+	int			validTuples = 0;
+	BlockNumber rightlink;
+	BlockNumber totalBlocks;
 
 	CHECK_FOR_INTERRUPTS();
 	check_stack_depth();
+
+	if (bms_is_member(blk, *visited))
+		return;
+	*visited = bms_add_member(*visited, blk);
 
 	pred = (char *) palloc(sizeof(char) * level * 4 + 1);
 	MemSet(pred, ' ', level*4);
@@ -174,6 +188,16 @@ gist_dumptree(Relation r, int level, BlockNumber blk, OffsetNumber coff, IdxInfo
 	}
 
 	maxoff = PageGetMaxOffsetNumber(page);
+	for (i = FirstOffsetNumber; i <= maxoff; i = OffsetNumberNext(i))
+	{
+		iid = PageGetItemId(page, i);
+		if (ItemIdIsValid(iid) && ItemIdHasStorage(iid))
+			validTuples++;
+	}
+	exactFree = (int) PageGetExactFreeSpace(page);
+	used = ((int) GIST_USABLE_PAGESIZE > exactFree) ? ((int) GIST_USABLE_PAGESIZE - exactFree) : 0;
+	rightlink = GistPageGetOpaque(page)->rightlink;
+	totalBlocks = RelationGetNumberOfBlocks(r);
 
 	while ( (info->ptr-((char*)info->txt)) + level*4 + 256 >= info->len ) {
 		int dist=info->ptr-((char*)info->txt);
@@ -189,19 +213,20 @@ gist_dumptree(Relation r, int level, BlockNumber blk, OffsetNumber coff, IdxInfo
 		coff,
 		level,
 		blk,
-		(int) maxoff,
+		validTuples,
 		(int) PageGetFreeSpace(page),
-		100.0*(((float)PAGESIZE)-(float)PageGetFreeSpace(page))/((float)PAGESIZE),
-		GistPageGetOpaque(page)->rightlink,
-		( GistPageGetOpaque(page)->rightlink == InvalidBlockNumber ) ? "InvalidBlockNumber" : "OK" );
+		100.0 * ((float) used) / ((float) GIST_USABLE_PAGESIZE),
+		rightlink,
+		( rightlink == InvalidBlockNumber ) ? "InvalidBlockNumber" : "OK" );
 	info->ptr=strchr(info->ptr,'\0');
 	pfree(pred);
 
 	if (!GistPageIsLeaf(page) && ( info->maxlevel<0 || level<info->maxlevel ) )
 	{
 		BlockNumber *children = (BlockNumber *) palloc(sizeof(BlockNumber) * (maxoff + 1));
-		BlockNumber totalBlocks = RelationGetNumberOfBlocks(r);
 		int nchildren = 0;
+		bool followRight = GistFollowRight(page);
+
 		for (i = FirstOffsetNumber; i <= maxoff; i = OffsetNumberNext(i)) {
 			BlockNumber childBlk;
 
@@ -219,13 +244,20 @@ gist_dumptree(Relation r, int level, BlockNumber blk, OffsetNumber coff, IdxInfo
 		UnlockReleaseBuffer(buffer);
 
 		for (i = 0; i < nchildren; i++) {
-			gist_dumptree(r, level + 1, children[i], i + FirstOffsetNumber, info);
+			gist_dumptree(r, level + 1, children[i], i + FirstOffsetNumber, info, visited);
 		}
 		pfree(children);
+
+		if (followRight && BlockNumberIsValid(rightlink) && rightlink < totalBlocks)
+			gist_dumptree(r, level, rightlink, coff, info, visited);
 	}
 	else
 	{
+		bool followRight = GistFollowRight(page);
 		UnlockReleaseBuffer(buffer);
+
+		if (followRight && BlockNumberIsValid(rightlink) && rightlink < totalBlocks)
+			gist_dumptree(r, level, rightlink, coff, info, visited);
 	}
 }
 
@@ -238,6 +270,7 @@ gist_tree(PG_FUNCTION_ARGS) {
 	Relation		index;
 	List	   *relname_list;
 	IdxInfo	info;
+	Bitmapset  *visited = NULL;
 
 	relname_list = textToQualifiedNameList(name);
 	relvar = makeRangeVarFromNameList(relname_list);
@@ -257,7 +290,8 @@ gist_tree(PG_FUNCTION_ARGS) {
 		PG_RETURN_POINTER(info.txt);
 	}
 
-	gist_dumptree(index, 0, GIST_ROOT_BLKNO, 0, &info);
+	gist_dumptree(index, 0, GIST_ROOT_BLKNO, 0, &info, &visited);
+	bms_free(visited);
 
 	gist_index_close(index);
 
@@ -278,7 +312,7 @@ typedef struct {
 } IdxStat;
 
 static void
-gist_stattree(Relation r, int level, BlockNumber blk, OffsetNumber coff, IdxStat *info) {
+gist_stattree(Relation r, int level, BlockNumber blk, OffsetNumber coff, IdxStat *info, Bitmapset **visited) {
 	Buffer		buffer;
 	Page		page;
 	IndexTuple	which;
@@ -287,10 +321,17 @@ gist_stattree(Relation r, int level, BlockNumber blk, OffsetNumber coff, IdxStat
 				maxoff;
 	int			used;
 	int			freeSpace;
+	BlockNumber rightlink;
+	BlockNumber totalBlocks;
+	bool		followRight;
 
 	(void) coff;
 	CHECK_FOR_INTERRUPTS();
 	check_stack_depth();
+
+	if (bms_is_member(blk, *visited))
+		return;
+	*visited = bms_add_member(*visited, blk);
 
 	buffer = ReadBuffer(r, blk);
 	LockBuffer(buffer, GIST_SHARE);
@@ -303,24 +344,33 @@ gist_stattree(Relation r, int level, BlockNumber blk, OffsetNumber coff, IdxStat
 	}
 
 	maxoff = PageGetMaxOffsetNumber(page);
-	freeSpace = (int) PageGetFreeSpace(page);
-	used = ((int) PAGESIZE > freeSpace) ? ((int) PAGESIZE - freeSpace) : 0;
+	freeSpace = (int) PageGetExactFreeSpace(page);
+	used = ((int) GIST_USABLE_PAGESIZE > freeSpace) ? ((int) GIST_USABLE_PAGESIZE - freeSpace) : 0;
+	rightlink = GistPageGetOpaque(page)->rightlink;
+	totalBlocks = RelationGetNumberOfBlocks(r);
+	followRight = GistFollowRight(page);
 
 	info->numpages++;
 	info->tuplesize += used;
 	info->totalsize += BLCKSZ;
-	info->numtuple += maxoff;
 	if ( info->level < level )
 		info->level = level;
 
 	if (GistPageIsLeaf(page)) {
 		info->numleafpages++;
 		info->leaftuplesize += used;
-		info->numleaftuple += maxoff;
+		for (i = FirstOffsetNumber; i <= maxoff; i = OffsetNumberNext(i)) {
+			iid = PageGetItemId(page, i);
+			if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
+				continue;
+			info->numtuple++;
+			info->numleaftuple++;
+			if (ItemIdIsDead(iid))
+				info->numinvalidtuple++;
+		}
 		UnlockReleaseBuffer(buffer);
 	} else {
 		BlockNumber *children = (BlockNumber *) palloc(sizeof(BlockNumber) * (maxoff + 1));
-		BlockNumber totalBlocks = RelationGetNumberOfBlocks(r);
 		int nchildren = 0;
 		for (i = FirstOffsetNumber; i <= maxoff; i = OffsetNumberNext(i)) {
 			BlockNumber childBlk;
@@ -328,6 +378,7 @@ gist_stattree(Relation r, int level, BlockNumber blk, OffsetNumber coff, IdxStat
 			iid = PageGetItemId(page, i);
 			if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
 				continue;
+			info->numtuple++;
 			which = (IndexTuple) PageGetItem(page, iid);
 			if ( GistTupleIsInvalid(which) )
 			{
@@ -342,10 +393,13 @@ gist_stattree(Relation r, int level, BlockNumber blk, OffsetNumber coff, IdxStat
 		UnlockReleaseBuffer(buffer);
 
 		for (i = 0; i < nchildren; i++) {
-			gist_stattree(r, level + 1, children[i], i + FirstOffsetNumber, info);
+			gist_stattree(r, level + 1, children[i], i + FirstOffsetNumber, info, visited);
 		}
 		pfree(children);
 	}
+
+	if (followRight && BlockNumberIsValid(rightlink) && rightlink < totalBlocks)
+		gist_stattree(r, level, rightlink, 0, info, visited);
 }
 
 PG_FUNCTION_INFO_V1(gist_stat);
@@ -357,6 +411,7 @@ gist_stat(PG_FUNCTION_ARGS) {
 	Relation		index;
 	List	   *relname_list;
 	IdxStat	info;
+	Bitmapset  *visited = NULL;
 	text *out=(text*)palloc(1024);
 	char *ptr=((char*)out)+VARHDRSZ;
 
@@ -385,7 +440,8 @@ gist_stat(PG_FUNCTION_ARGS) {
 		PG_RETURN_POINTER(out);
 	}
 
-	gist_stattree(index, 0, GIST_ROOT_BLKNO, 0, &info);
+	gist_stattree(index, 0, GIST_ROOT_BLKNO, 0, &info, &visited);
+	bms_free(visited);
 
 	gist_index_close(index);
 
@@ -429,6 +485,7 @@ typedef struct {
 	Datum		*dvalues;
 	bool		*nulls;
 	GPItem		*item;
+	Bitmapset	*visited;
 	MemoryContext	tmpctx;
 } TypeStorage;
 
@@ -441,7 +498,11 @@ pushGPPage( FuncCallContext *funcctx, BlockNumber blk, int level ) {
 	if (RelationGetNumberOfBlocks(st->index) <= blk)
 		return st->item;
 
+	if (bms_is_member(blk, st->visited))
+		return st->item;
+
 	oldcontext = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
+	st->visited = bms_add_member(st->visited, blk);
 	nitem = (GPItem*)palloc( sizeof(GPItem) );
 	nitem->blk = blk;
 	nitem->offset = FirstOffsetNumber;
@@ -547,6 +608,11 @@ close_call( FuncCallContext  *funcctx ) {
 	{
 		while(st->item && popGPPage(funcctx));
 
+		if (st->visited)
+		{
+			bms_free(st->visited);
+			st->visited = NULL;
+		}
 		if (st->index) {
 			gist_index_close(st->index);
 			st->index = NULL;
@@ -555,6 +621,7 @@ close_call( FuncCallContext  *funcctx ) {
 	else
 	{
 		st->item = NULL;
+		st->visited = NULL;
 		st->index = NULL;
 	}
 
@@ -612,6 +679,8 @@ gist_print(PG_FUNCTION_ARGS) {
 		bool isLeaf;
 		bool isInvalid;
 		BlockNumber downlink = InvalidBlockNumber;
+		BlockNumber rightlink = InvalidBlockNumber;
+		bool followRight = false;
 		int current_level;
 
 		buffer = ReadBuffer(st->index, st->item->blk);
@@ -625,17 +694,26 @@ gist_print(PG_FUNCTION_ARGS) {
 			continue;
 		}
 
+		if (st->item->offset == FirstOffsetNumber && GistFollowRight(page))
+		{
+			followRight = true;
+			rightlink = GistPageGetOpaque(page)->rightlink;
+		}
+
 		iid = PageGetItemId(page, st->item->offset);
 		if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
 		{
+			current_level = st->item->level;
 			st->item->offset = OffsetNumberNext(st->item->offset);
 			UnlockReleaseBuffer(buffer);
+			if (followRight && BlockNumberIsValid(rightlink))
+				pushGPPage(funcctx, rightlink, current_level);
 			continue;
 		}
 
 		ituple = (IndexTuple) PageGetItem(page, iid);
 		isLeaf = GistPageIsLeaf(page);
-		isInvalid = (!isLeaf && GistTupleIsInvalid(ituple));
+		isInvalid = (!isLeaf && GistTupleIsInvalid(ituple)) || (isLeaf && ItemIdIsDead(iid));
 		if (!isLeaf)
 			downlink = ItemPointerGetBlockNumber(&(ituple->t_tid));
 		current_level = st->item->level;
@@ -683,7 +761,9 @@ gist_print(PG_FUNCTION_ARGS) {
 		/* Fix 3: Release buffer lock and pin BEFORE yielding control! */
 		UnlockReleaseBuffer(buffer);
 
-		/* If non-leaf, push downlink child page onto the stack */
+		/* Push rightlink for incomplete split at the same level, then child downlink */
+		if (followRight && BlockNumberIsValid(rightlink))
+			pushGPPage(funcctx, rightlink, current_level);
 		if (!isLeaf && BlockNumberIsValid(downlink))
 			pushGPPage(funcctx, downlink, current_level + 1);
 
@@ -714,18 +794,45 @@ typedef struct GinStatState {
 	MemoryContext	tmpctx;
 } GinStatState;
 
+static uint64
+ginDataLeafPageCountItems(Page page)
+{
+	if (GinPageIsCompressed(page))
+	{
+		char	   *ptr = (char *) GinDataLeafPageGetPostingList(page);
+		char	   *endptr = ptr + GinDataLeafPageGetPostingListSize(page);
+		uint64		count = 0;
+
+		while (ptr < endptr)
+		{
+			GinPostingList *seg = (GinPostingList *) ptr;
+			int			i;
+
+			count++;
+			for (i = 0; i < seg->nbytes; i++)
+			{
+				if ((seg->bytes[i] & 0x80) == 0)
+					count++;
+			}
+			ptr = (char *) GinNextPostingListSegment(seg);
+		}
+		return count;
+	}
+	return (uint64) GinPageGetOpaque(page)->maxoff;
+}
+
 static bool
 moveRightIfItNeeded( GinStatState *st )
 {
 	Page page = BufferGetPage(st->buffer);
 
-	while ( st->offset > PageGetMaxOffsetNumber(page) ) {
+	while ( GinPageIsDeleted(page) || st->offset > PageGetMaxOffsetNumber(page) ) {
 		/*
 		* We scaned the whole page, so we should take right page
 		*/
 		BlockNumber blkno = GinPageGetOpaque(page)->rightlink;
 
-		if ( GinPageRightMost(page) )
+		if ( GinPageRightMost(page) || !BlockNumberIsValid(blkno) )
 			return false;  /* no more page */
 
 		LockBuffer(st->buffer, GIN_UNLOCK);
@@ -761,7 +868,7 @@ refindPosition(GinStatState *st)
 		if (GinPageIsLeaf(page))
 			break;
 
-		if (PageGetMaxOffsetNumber(page) < FirstOffsetNumber) {
+		if (GinPageIsDeleted(page) || PageGetMaxOffsetNumber(page) < FirstOffsetNumber) {
 			LockBuffer(st->buffer, GIN_UNLOCK);
 			st->bufferIsLocked = false;
 			return false;
@@ -776,7 +883,13 @@ refindPosition(GinStatState *st)
 	}
 
 	if (st->offset == InvalidOffsetNumber) {
-		return (PageGetMaxOffsetNumber(page) >= FirstOffsetNumber ) ? true : false; /* first one */
+		return true; /* gin_stat increments offset and moves right if needed */
+	}
+
+	if (GinPageIsDeleted(page))
+	{
+		if (!moveRightIfItNeeded(st))
+			return false;
 	}
 
 	for(;;) {
@@ -937,11 +1050,10 @@ processTuple( FuncCallContext  *funcctx,  GinStatState *st, IndexTuple itup ) {
 		BlockNumber	rootblkno = GinGetPostingTree(itup);
 		GinBtreeData	btree;
 		GinBtreeStack	*stack;
-		ItemPointerData	minItem;
-		int				nlist;
-		ItemPointer		list;
-		Page		page;
-		uint32		predictNumber;
+		uint64		totalRows = 0;
+		Bitmapset  *visited_data = NULL;
+		Buffer		curbuf;
+		bool		is_stack_buf = true;
 
 		LockBuffer(st->buffer, GIN_UNLOCK);
 		st->bufferIsLocked = false;
@@ -950,18 +1062,42 @@ processTuple( FuncCallContext  *funcctx,  GinStatState *st, IndexTuple itup ) {
 #else
 		stack = ginScanBeginPostingTree(&btree, st->index, rootblkno, NULL);
 #endif
-		page = BufferGetPage(stack->buffer);
-		ItemPointerSetMin(&minItem);
-		list = GinDataLeafPageGetItems(page, &nlist, minItem);
-		if (list)
-			pfree(list);
-		predictNumber = stack->predictNumber;
+		curbuf = stack->buffer;
+		for (;;)
 		{
-			int64 totalRows = (int64) predictNumber * (int64) nlist;
-			st->dvalues[1] = Int32GetDatum( (totalRows > PG_INT32_MAX) ? PG_INT32_MAX : (int32) totalRows );
-		}
+			Page		dpage = BufferGetPage(curbuf);
+			BlockNumber dblkno = BufferGetBlockNumber(curbuf);
+			BlockNumber nextblk;
+			bool		rightmost;
 
-		LockBuffer(stack->buffer, GIN_UNLOCK);
+			CHECK_FOR_INTERRUPTS();
+			if (bms_is_member(dblkno, visited_data))
+			{
+				LockBuffer(curbuf, GIN_UNLOCK);
+				if (!is_stack_buf)
+					ReleaseBuffer(curbuf);
+				break;
+			}
+			visited_data = bms_add_member(visited_data, dblkno);
+
+			if (!PageIsNew(dpage) && !GinPageIsDeleted(dpage) && GinPageIsLeaf(dpage))
+				totalRows += ginDataLeafPageCountItems(dpage);
+
+			rightmost = GinPageRightMost(dpage);
+			nextblk = GinPageGetOpaque(dpage)->rightlink;
+			LockBuffer(curbuf, GIN_UNLOCK);
+			if (!is_stack_buf)
+				ReleaseBuffer(curbuf);
+
+			if (rightmost || !BlockNumberIsValid(nextblk))
+				break;
+
+			curbuf = ReadBuffer(st->index, nextblk);
+			LockBuffer(curbuf, GIN_SHARE);
+			is_stack_buf = false;
+		}
+		bms_free(visited_data);
+		st->dvalues[1] = Int32GetDatum( (totalRows > PG_INT32_MAX) ? PG_INT32_MAX : (int32) totalRows );
 		freeGinBtreeStack(stack);
 	} else {
 		st->dvalues[1] = Int32GetDatum( GinGetNPosting(itup) );
@@ -1038,39 +1174,50 @@ Datum
 gin_count_estimate(PG_FUNCTION_ARGS) {
 	text			*name=PG_GETARG_TEXT_PP(0);
 	Relation		index;
+	Relation		heapRel;
 	IndexScanDesc	scan;
 	int64			count = 0;
+	int64			exact_tuples = 0;
+	int64			lossy_pages = 0;
 	ScanKeyData		key;
 	List			*relname_list;
 	RangeVar		*relvar;
+	Oid				indexOid, heapOid;
 	TIDBitmap		*bitmap;
+
+	gevel_require_superuser();
 
 	relname_list = textToQualifiedNameList(name);
 	relvar = makeRangeVarFromNameList(relname_list);
-	index = gin_index_open(relvar);
+	indexOid = RangeVarGetRelid(relvar, NoLock, false);
+	heapOid = IndexGetRelation(indexOid, true);
+	if (!OidIsValid(heapOid))
+		elog(ERROR, "relation \"%s\" is not an index", relvar->relname);
+
+	/* Strict lock hierarchy: table first, then index */
+	heapRel = table_open(heapOid, AccessShareLock);
+	index = checkOpenedRelation(index_open(indexOid, AccessShareLock), GIN_AM_OID);
 
 	if (!index->rd_index->indisvalid) {
 		char *idxname = pstrdup(RelationGetRelationName(index));
 		gin_index_close(index);
+		table_close(heapRel, AccessShareLock);
 		PG_FREE_IF_COPY(name, 0);
 		elog(ERROR, "index \"%s\" is not valid", idxname);
 	}
 
 	if ( index->rd_opcintype[0] != TSVECTOROID ) {
 		gin_index_close(index);
+		table_close(heapRel, AccessShareLock);
 		PG_FREE_IF_COPY(name, 0);
 		elog(ERROR, "Column type is not a tsvector");
 	}
 
 	bitmap = tbm_create(work_mem * 1024L, NULL);
 
-	key.sk_flags = 0;
-	key.sk_attno = 1;
-	key.sk_strategy	= TSearchStrategyNumber;
-	key.sk_subtype  = 0;
-	key.sk_argument = PG_GETARG_DATUM(1);
-
-	fmgr_info( F_TS_MATCH_VQ , &key.sk_func );
+	ScanKeyEntryInitialize(&key, 0, 1, TSearchStrategyNumber, InvalidOid,
+						   index->rd_indcollation[0], F_TS_MATCH_VQ,
+						   PG_GETARG_DATUM(1));
 
 #if PG_VERSION_NUM >= 180000
 	scan = index_beginscan_bitmap(index, SnapshotSelf, NULL, 1);
@@ -1080,10 +1227,47 @@ gin_count_estimate(PG_FUNCTION_ARGS) {
 	index_rescan(scan, &key, 1, NULL, 0);
 
 	count = index_getbitmap(scan, bitmap);
+
+#if PG_VERSION_NUM >= 180000
+	{
+		TBMPrivateIterator *iter = tbm_begin_private_iterate(bitmap);
+		TBMIterateResult tbmres;
+
+		while (tbm_private_iterate(iter, &tbmres))
+		{
+			if (tbmres.lossy)
+				lossy_pages++;
+			else
+			{
+				OffsetNumber offs[TBM_MAX_TUPLES_PER_PAGE];
+				exact_tuples += tbm_extract_page_tuple(&tbmres, offs, TBM_MAX_TUPLES_PER_PAGE);
+			}
+		}
+		tbm_end_private_iterate(iter);
+	}
+#else
+	{
+		TBMIterator *iter = tbm_begin_iterate(bitmap);
+		TBMIterateResult *tbmres;
+
+		while ((tbmres = tbm_iterate(iter)) != NULL)
+		{
+			if (tbmres->lossy)
+				lossy_pages++;
+			else
+				exact_tuples += tbmres->ntuples;
+		}
+		tbm_end_iterate(iter);
+	}
+#endif
+	if (exact_tuples + lossy_pages > count)
+		count = exact_tuples + lossy_pages;
+
 	tbm_free(bitmap);
 
 	index_endscan( scan );
 	gin_index_close(index);
+	table_close(heapRel, AccessShareLock);
 	PG_FREE_IF_COPY(name, 0);
 
 	PG_RETURN_INT64(count);
@@ -1181,10 +1365,22 @@ spgist_stat(PG_FUNCTION_ARGS)
 
 		if (SpGistPageIsLeaf(page))
 		{
+			OffsetNumber i,
+						max = PageGetMaxOffsetNumber(page);
+
 			leafPages++;
-			leafTuples += PageGetMaxOffsetNumber(page);
 			nLeafPlaceholder += SpGistPageGetOpaque(page)->nPlaceholder;
 			nLeafRedirect += SpGistPageGetOpaque(page)->nRedirection;
+			for (i = FirstOffsetNumber; i <= max; i = OffsetNumberNext(i))
+			{
+				ItemId iid = PageGetItemId(page, i);
+				if (ItemIdIsValid(iid) && ItemIdHasStorage(iid))
+				{
+					SpGistDeadTuple dt = (SpGistDeadTuple) PageGetItem(page, iid);
+					if (dt->tupstate == SPGIST_LIVE)
+						leafTuples++;
+				}
+			}
 		}
 		else
 		{
@@ -1193,17 +1389,20 @@ spgist_stat(PG_FUNCTION_ARGS)
 
 			innerPages++;
 			max = PageGetMaxOffsetNumber(page);
-			innerTuples += max;
 			nInnerPlaceholder += SpGistPageGetOpaque(page)->nPlaceholder;
 			nInnerRedirect += SpGistPageGetOpaque(page)->nRedirection;
 			for (i = FirstOffsetNumber; i <= max; i++)
 			{
 				ItemId iid = PageGetItemId(page, i);
-				if (ItemIdHasStorage(iid))
+				if (ItemIdIsValid(iid) && ItemIdHasStorage(iid))
 				{
 					SpGistInnerTuple it = (SpGistInnerTuple) PageGetItem(page, iid);
-					if (it->tupstate == SPGIST_LIVE && it->allTheSame)
-						nAllTheSame++;
+					if (it->tupstate == SPGIST_LIVE)
+					{
+						innerTuples++;
+						if (it->allTheSame)
+							nAllTheSame++;
+					}
 				}
 			}
 		}
@@ -1275,9 +1474,13 @@ typedef struct SPGistPrintStackElem {
 typedef struct SPGistPrint {
 	SpGistState	state;
 	Relation	index;
-	Datum		dvalues[8 /* see CreateTemplateTupleDesc call */];
-	bool			nulls[8];
-	List		*stack;
+	Datum	   *dvalues;
+	bool	   *nulls;
+	int			natts;
+	Datum	   *leafDatums;
+	bool	   *leafNulls;
+	List	   *stack;
+	Bitmapset  *visited;
 	MemoryContext	tmpctx;
 } SPGistPrint;
 
@@ -1287,6 +1490,14 @@ resolve_spgist_type(Relation index, SpGistTypeDesc *typedesc)
 	if (typedesc->type != VOIDOID && get_typtype(typedesc->type) == TYPTYPE_PSEUDO)
 	{
 		Oid concreteType = INDEX_GET_ATTR(index, 0)->atttypid;
+
+		if (typedesc->type == ANYELEMENTOID || typedesc->type == ANYNONARRAYOID)
+		{
+			Oid elemType = get_element_type(concreteType);
+			if (OidIsValid(elemType))
+				concreteType = elemType;
+		}
+
 		typedesc->type = concreteType;
 		get_typlenbyval(concreteType, &typedesc->attlen, &typedesc->attbyval);
 	}
@@ -1355,7 +1566,14 @@ close_spgist_print(SPGistPrint *prst) {
 	if (prst && prst->index != NULL)
 	{
 		if (!IsAbortedTransactionBlockState())
+		{
+			if (prst->visited)
+			{
+				bms_free(prst->visited);
+				prst->visited = NULL;
+			}
 			index_close(prst->index, AccessShareLock);
+		}
 		prst->index = NULL;
 	}
 }
@@ -1406,10 +1624,21 @@ spgist_print(PG_FUNCTION_ARGS)
 
 		{
 			Oid prefixType = resolve_spgist_type(index, &prst->state.attPrefixType);
-			Oid labelType = prst->state.attLabelType.type;
+			Oid labelType = resolve_spgist_type(index, &prst->state.attLabelType);
 			Oid leafType = resolve_spgist_type(index, &prst->state.attLeafType);
+			int idx_natts = index->rd_att->natts;
+			int k;
 
-			tupdesc = CreateTemplateTupleDesc(3 /* types */ + 1 /* level */ + 1 /* nlabel */ +  2 /* tids */ + 1);
+			prst->natts = 8 + (idx_natts > 1 ? idx_natts - 1 : 0);
+			prst->dvalues = (Datum *) palloc0(prst->natts * sizeof(Datum));
+			prst->nulls = (bool *) palloc0(prst->natts * sizeof(bool));
+			if (idx_natts > 1)
+			{
+				prst->leafDatums = (Datum *) palloc(idx_natts * sizeof(Datum));
+				prst->leafNulls = (bool *) palloc(idx_natts * sizeof(bool));
+			}
+
+			tupdesc = CreateTemplateTupleDesc(prst->natts);
 			TupleDescInitEntry(tupdesc, 1, "tid", TIDOID, -1, 0);
 			TupleDescInitEntry(tupdesc, 2, "allthesame", BOOLOID, -1, 0);
 			TupleDescInitEntry(tupdesc, 3, "node", INT4OID, -1, 0);
@@ -1421,6 +1650,12 @@ spgist_print(PG_FUNCTION_ARGS)
 					(labelType == VOIDOID) ? INT4OID : labelType, -1, 0);
 			TupleDescInitEntry(tupdesc, 8, "leaf",
 					(leafType == VOIDOID) ? INT4OID : leafType, -1, 0);
+			for (k = 1; k < idx_natts; k++)
+			{
+				Form_pg_attribute att = TupleDescAttr(index->rd_att, k);
+				TupleDescInitEntry(tupdesc, 8 + k, NameStr(att->attname),
+								   att->atttypid, att->atttypmod, att->attndims);
+			}
 		}
 
 #if PG_VERSION_NUM >= 190000
@@ -1499,11 +1734,26 @@ next:
 		{
 			ItemId iid = PageGetItemId(page, offset);
 			if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid)) {
+				spgist_push_next_root_leaf(funcctx, prst, page, blkno, offset, s->level);
 				UnlockReleaseBuffer(buffer);
 				pfree(s);
 				goto next;
 			}
 			dtuple = (SpGistDeadTuple) PageGetItem(page, iid);
+		}
+
+		if (s->nlabel == 0 && blkno < (BlockNumber) (PG_INT32_MAX / (MaxOffsetNumber + 1)))
+		{
+			uint32 visit_key = blkno * (MaxOffsetNumber + 1) + offset;
+			if (bms_is_member((int) visit_key, prst->visited))
+			{
+				UnlockReleaseBuffer(buffer);
+				pfree(s);
+				goto next;
+			}
+			oldcontext = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
+			prst->visited = bms_add_member(prst->visited, (int) visit_key);
+			MemoryContextSwitchTo(oldcontext);
 		}
 
 		if (dtuple->tupstate == SPGIST_REDIRECT) {
@@ -1561,6 +1811,29 @@ next:
 				prst->nulls[7] = false;
 			}
 
+			if (prst->index->rd_att->natts > 1)
+			{
+				int k;
+
+				spgDeformLeafTuple(leafTuple, prst->state.leafTupDesc,
+								   prst->leafDatums, prst->leafNulls,
+								   SpGistPageStoresNulls(page));
+				for (k = 1; k < prst->index->rd_att->natts; k++)
+				{
+					if (prst->leafNulls[k])
+					{
+						prst->dvalues[7 + k] = (Datum) 0;
+						prst->nulls[7 + k] = true;
+					}
+					else
+					{
+						Form_pg_attribute att = TupleDescAttr(prst->index->rd_att, k);
+						prst->dvalues[7 + k] = safe_index_datum(prst->leafDatums[k], att);
+						prst->nulls[7 + k] = false;
+					}
+				}
+			}
+
 			MemoryContextSwitchTo(oldcontext);
 		} else {
 			SpGistInnerTuple	innerTuple = (SpGistInnerTuple)dtuple;
@@ -1609,6 +1882,14 @@ next:
 			} else
 				prst->nulls[6] = true;
 			prst->nulls[7] = true;
+			{
+				int k;
+				for (k = 8; k < prst->natts; k++)
+				{
+					prst->dvalues[k] = (Datum) 0;
+					prst->nulls[k] = true;
+				}
+			}
 
 			MemoryContextSwitchTo(oldcontext);
 
@@ -1902,7 +2183,7 @@ typedef struct
  */
 static void
 btree_deep_search(Relation rel, int level,
-		BlockNumber blk,  BtreeIdxInfo *btreeIdxInfo, TreeCond cond)
+		BlockNumber blk, BtreeIdxInfo *btreeIdxInfo, TreeCond cond, Bitmapset **visited)
 {
 	Page			page;
 	IndexTuple		itup;
@@ -1910,13 +2191,17 @@ btree_deep_search(Relation rel, int level,
 	OffsetNumber	i,
 					maxoff;
 	BTPageOpaque	opaque;
-	Buffer buffer;
+	Buffer			buffer;
 
 	CHECK_FOR_INTERRUPTS();
 	check_stack_depth();
 
 	if (!BlockNumberIsValid(blk) || blk == P_NONE)
 		return;
+
+	if (bms_is_member(blk, *visited))
+		return;
+	*visited = bms_add_member(*visited, blk);
 
 	buffer = _bt_getbuf(rel, blk, BT_READ);
 	if (!BufferIsValid(buffer))
@@ -1937,42 +2222,58 @@ btree_deep_search(Relation rel, int level,
 	{
 		case stat:
 		{
+			int		exactFree = (int) PageGetExactFreeSpace(page);
+			int		used = ((int) BTREE_USABLE_PAGESIZE > exactFree) ? ((int) BTREE_USABLE_PAGESIZE - exactFree) : 0;
+			bool	isLeaf = P_ISLEAF(opaque);
+
 			btreeIdxInfo->idxStat.numpages++;
-			btreeIdxInfo->idxStat.tuplesize+=(BLCKSZ - PageGetFreeSpace(page));
-			btreeIdxInfo->idxStat.totalsize+=BLCKSZ;
-			btreeIdxInfo->idxStat.numtuple+=maxoff;
+			btreeIdxInfo->idxStat.tuplesize += used;
+			btreeIdxInfo->idxStat.totalsize += BLCKSZ;
 
 			if (level > btreeIdxInfo->idxStat.level)
 				btreeIdxInfo->idxStat.level = level;
 
-			if (P_ISLEAF(opaque))
+			if (isLeaf)
 			{
-				int dataTuples = maxoff - (P_RIGHTMOST(opaque) ? 0 : 1);
-				if (dataTuples < 0) dataTuples = 0;
-
 				btreeIdxInfo->idxStat.numleafpages++;
-				btreeIdxInfo->idxStat.leaftuplesize+=(BLCKSZ - PageGetFreeSpace(page));
+				btreeIdxInfo->idxStat.leaftuplesize += used;
+			}
 
-				for (i = P_FIRSTDATAKEY(opaque); i <= maxoff; i = OffsetNumberNext(i))
+			for (i = P_FIRSTDATAKEY(opaque); i <= maxoff; i = OffsetNumberNext(i))
+			{
+				iid = PageGetItemId(page, i);
+				if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid) || ItemIdIsDead(iid))
 				{
-					iid = PageGetItemId(page, i);
-					if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
-						continue;
-					itup = (IndexTuple) PageGetItem(page, iid);
-					if (BTreeTupleIsPosting(itup))
-					{
-						int extra = BTreeTupleGetNPosting(itup) - 1;
-						dataTuples += extra;
-						btreeIdxInfo->idxStat.numtuple += extra;
-					}
+					btreeIdxInfo->idxStat.numinvalidtuple++;
+					btreeIdxInfo->idxStat.numtuple++;
+					continue;
 				}
-				btreeIdxInfo->idxStat.numleaftuple += dataTuples;
+				if (isLeaf)
+				{
+					int npost;
+					itup = (IndexTuple) PageGetItem(page, iid);
+					npost = BTreeTupleIsPosting(itup) ? BTreeTupleGetNPosting(itup) : 1;
+					btreeIdxInfo->idxStat.numleaftuple += npost;
+					btreeIdxInfo->idxStat.numtuple += npost;
+				}
+				else
+				{
+					btreeIdxInfo->idxStat.numtuple++;
+				}
 			}
 			break;
 		}
 		case print:
 		{
-			char *pred;
+			char   *pred;
+			int		numTuples = 0;
+
+			for (i = P_FIRSTDATAKEY(opaque); i <= maxoff; i = OffsetNumberNext(i))
+			{
+				iid = PageGetItemId(page, i);
+				if (ItemIdIsValid(iid) && ItemIdHasStorage(iid))
+					numTuples++;
+			}
 
 			while ( (btreeIdxInfo->idxInfo.ptr-((char*)btreeIdxInfo->idxInfo.txt))
 					+ level*4 + 256 >= btreeIdxInfo->idxInfo.len )
@@ -1994,7 +2295,7 @@ btree_deep_search(Relation rel, int level,
 							pred,
 							level,
 							blk,
-							(int)maxoff);
+							numTuples);
 
 			pfree(pred);
 			btreeIdxInfo->idxInfo.ptr=strchr(btreeIdxInfo->idxInfo.ptr,'\0');
@@ -2014,7 +2315,8 @@ btree_deep_search(Relation rel, int level,
 
 			if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
 			{
-				btreeIdxInfo->idxStat.numinvalidtuple++;
+				if (cond == print)
+					btreeIdxInfo->idxStat.numinvalidtuple++;
 				continue;
 			}
 
@@ -2024,7 +2326,7 @@ btree_deep_search(Relation rel, int level,
 		_bt_relbuf(rel, buffer);
 
 		for (i = 0; i < nchildren; i++)
-			btree_deep_search(rel, level + 1, children[i], btreeIdxInfo, cond);
+			btree_deep_search(rel, level + 1, children[i], btreeIdxInfo, cond, visited);
 
 		pfree(children);
 	}
@@ -2051,10 +2353,6 @@ btree_stat(PG_FUNCTION_ARGS)
 	Relation	index;
 	List		*relname_list;
 	BtreeIdxInfo btreeIdxInfo;
-
-	Buffer		metabuf;
-	Page		metapg;
-	BTMetaPageData *metad;
 	BlockNumber rootBlk;
 
 	text *out=(text*)palloc(1024);
@@ -2086,14 +2384,21 @@ btree_stat(PG_FUNCTION_ARGS)
 	}
 
 	/* Start dts from root */
-	metabuf = _bt_getbuf(index, BTREE_METAPAGE, BT_READ);
-	metapg = BufferGetPage(metabuf);
-	metad = BTPageGetMeta(metapg);
-	rootBlk = metad->btm_root;
-	UnlockReleaseBuffer(metabuf);
+	{
+		Buffer		rootbuf = _bt_gettrueroot(index);
+		Bitmapset  *visited = NULL;
 
-	if (rootBlk != P_NONE)
-		btree_deep_search(index, 0, rootBlk, &btreeIdxInfo, stat);
+		rootBlk = P_NONE;
+		if (BufferIsValid(rootbuf))
+		{
+			rootBlk = BufferGetBlockNumber(rootbuf);
+			UnlockReleaseBuffer(rootbuf);
+		}
+
+		if (rootBlk != P_NONE)
+			btree_deep_search(index, 0, rootBlk, &btreeIdxInfo, stat, &visited);
+		bms_free(visited);
+	}
 
 	btree_index_close(index);
 
@@ -2129,6 +2434,7 @@ typedef struct BtPItem
 {
 	BlockNumber	   blk;
 	OffsetNumber   offset;
+	int			   posting_idx;
 	int			   level;
 	struct BtPItem *next;
 } BtPItem;
@@ -2141,6 +2447,7 @@ typedef struct
 	Datum	 *dvalues;
 	bool	 *nulls;
 	BtPItem	 *item;
+	Bitmapset *visited;
 	MemoryContext tmpctx;
 } BtTypeStorage;
 
@@ -2154,10 +2461,15 @@ pushBtPPage( FuncCallContext *funcctx, BlockNumber blk, int level )
 	if (RelationGetNumberOfBlocks(st->index) <= blk)
 		return st->item;
 
+	if (bms_is_member(blk, st->visited))
+		return st->item;
+
 	oldcontext = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
+	st->visited = bms_add_member(st->visited, blk);
 	nitem = (BtPItem*)palloc( sizeof(BtPItem) );
 	nitem->blk = blk;
 	nitem->offset = InvalidOffsetNumber;
+	nitem->posting_idx = 0;
 	nitem->level = level;
 	nitem->next = st->item;
 	st->item = nitem;
@@ -2204,6 +2516,11 @@ btree_close_call( FuncCallContext  *funcctx )
 		while (st->item)
 			popBtPPage(funcctx);
 
+		if (st->visited)
+		{
+			bms_free(st->visited);
+			st->visited = NULL;
+		}
 		if (st->index != NULL)
 		{
 			btree_index_close(st->index);
@@ -2213,6 +2530,7 @@ btree_close_call( FuncCallContext  *funcctx )
 	else
 	{
 		st->item = NULL;
+		st->visited = NULL;
 		st->index = NULL;
 	}
 
@@ -2321,9 +2639,6 @@ btree_tree(PG_FUNCTION_ARGS)
 	Relation		index;
 	List			*relname_list;
 	BtreeIdxInfo btreeIdxInfo;
-	Buffer			metabuf;
-	Page			metapg;
-	BTMetaPageData  *metad;
 	BlockNumber		rootBlk;
 
 	/*
@@ -2351,14 +2666,21 @@ btree_tree(PG_FUNCTION_ARGS)
 	}
 
 	/* Start dts from root block */
-	metabuf = _bt_getbuf(index, BTREE_METAPAGE, BT_READ);
-	metapg = BufferGetPage(metabuf);
-	metad = BTPageGetMeta(metapg);
-	rootBlk = metad->btm_root;
-	UnlockReleaseBuffer(metabuf);
+	{
+		Buffer		rootbuf = _bt_gettrueroot(index);
+		Bitmapset  *visited = NULL;
 
-	if (rootBlk != P_NONE)
-		btree_deep_search(index, 0, rootBlk, &btreeIdxInfo, print);
+		rootBlk = P_NONE;
+		if (BufferIsValid(rootbuf))
+		{
+			rootBlk = BufferGetBlockNumber(rootbuf);
+			UnlockReleaseBuffer(rootbuf);
+		}
+
+		if (rootBlk != P_NONE)
+			btree_deep_search(index, 0, rootBlk, &btreeIdxInfo, print, &visited);
+		bms_free(visited);
+	}
 
 	btree_index_close(index);
 
@@ -2454,7 +2776,7 @@ btree_print(PG_FUNCTION_ARGS)
 
 		st->dvalues[0] = Int32GetDatum(current_level);
 		st->nulls[0] = false;
-		st->dvalues[1] = BoolGetDatum(true);
+		st->dvalues[1] = BoolGetDatum(!ItemIdIsDead(iid));
 		st->nulls[1] = false;
 
 		for (i = 2; i < funcctx->attinmeta->tupdesc->natts; i++)
@@ -2484,8 +2806,17 @@ btree_print(PG_FUNCTION_ARGS)
 			}
 		}
 
-		/* Advance offset */
-		st->item->offset = OffsetNumberNext(st->item->offset);
+		/* Advance offset or posting index */
+		if (isLeaf && BTreeTupleIsPosting(ituple) &&
+			st->item->posting_idx + 1 < BTreeTupleGetNPosting(ituple))
+		{
+			st->item->posting_idx++;
+		}
+		else
+		{
+			st->item->posting_idx = 0;
+			st->item->offset = OffsetNumberNext(st->item->offset);
+		}
 
 		/* Fix 3: Release buffer lock and pin BEFORE yielding control! */
 		_bt_relbuf(st->index, buffer);
@@ -2658,8 +2989,62 @@ brin_stat(PG_FUNCTION_ARGS)
 }
 
 /*
- * Print numbers of heap blocks from revmap
- * and numbers of end blocks from ranges
+ * Format decoded BRIN column summary values into buf.
+ */
+static void
+format_brin_tuple_values(StringInfo buf, BrinDesc *bdesc, BrinTuple *tup, BrinMemTuple *dtup)
+{
+	int col;
+
+	if (BrinTupleIsPlaceholder(tup) || BrinTupleIsEmptyRange(tup))
+	{
+		appendStringInfoString(buf, "-");
+		return;
+	}
+
+	brin_deform_tuple(bdesc, tup, dtup);
+	appendStringInfoChar(buf, '{');
+	for (col = 0; col < bdesc->bd_tupdesc->natts; col++)
+	{
+		BrinValues *bval = &dtup->bt_columns[col];
+		BrinOpcInfo *opcinfo = bdesc->bd_info[col];
+
+		if (col > 0)
+			appendStringInfoString(buf, ", ");
+
+		if (bval->bv_allnulls)
+		{
+			appendStringInfoString(buf, "all nulls");
+		}
+		else
+		{
+			int j;
+
+			appendStringInfoChar(buf, '[');
+			for (j = 0; j < opcinfo->oi_nstored; j++)
+			{
+				Oid typoid = opcinfo->oi_typcache[j]->type_id;
+				Oid typoutput;
+				bool typisvarlena;
+				char *valstr;
+
+				if (j > 0)
+					appendStringInfoString(buf, ", ");
+				getTypeOutputInfo(typoid, &typoutput, &typisvarlena);
+				valstr = OidOutputFunctionCall(typoutput, bval->bv_values[j]);
+				appendStringInfoString(buf, valstr);
+				pfree(valstr);
+			}
+			if (bval->bv_hasnulls)
+				appendStringInfoString(buf, "; has nulls");
+			appendStringInfoChar(buf, ']');
+		}
+	}
+	appendStringInfoChar(buf, '}');
+}
+
+/*
+ * Print BRIN page range summary status and decoded tuples from revmap
  */
 PG_FUNCTION_INFO_V1(brin_print);
 Datum brin_print(PG_FUNCTION_ARGS);
@@ -2675,12 +3060,13 @@ brin_print(PG_FUNCTION_ARGS)
 	BlockNumber numBlocks;
 	BlockNumber pagesPerRange;
 	BrinRevmap *revmap;
+	BrinDesc   *bdesc;
+	BrinMemTuple *dtup;
 	Relation heapRel;
 	Oid indexOid, heapOid;
-	int len = 1024;
-
-	text *out=(text*)palloc(len);
-	char *ptr=((char*)out)+VARHDRSZ;
+	Buffer buf = InvalidBuffer;
+	StringInfoData out;
+	text *res;
 
 	gevel_require_superuser();
 
@@ -2698,11 +3084,17 @@ brin_print(PG_FUNCTION_ARGS)
 	/* Determine range of pages to process */
 	numBlocks = RelationGetNumberOfBlocks(heapRel);
 	revmap = GEVEL_BRIN_REVMAP_INIT(index, &pagesPerRange);
+	bdesc = brin_build_desc(index);
+	dtup = brin_new_memtuple(bdesc);
+
+	initStringInfo(&out);
 
 	for (heapBlk = 0; heapBlk < numBlocks; )
 	{
 		BlockNumber rangeEndBlk;
-		BlockNumber rangeBlk;
+		BrinTuple  *tup;
+		OffsetNumber off = InvalidOffsetNumber;
+		Size		tupSize = 0;
 
 		CHECK_FOR_INTERRUPTS();
 
@@ -2711,60 +3103,57 @@ brin_print(PG_FUNCTION_ARGS)
 		else
 			rangeEndBlk = pagesPerRange;
 
-		while ((ptr - ((char*)out)) + 256 >= len)
+		tup = GEVEL_BRIN_GET_TUPLE(revmap, heapBlk, &buf, &off, &tupSize,
+								   BUFFER_LOCK_SHARE);
+
+		if (tup)
 		{
-			int dist = ptr - ((char*)out);
-			if ((Size) len > MaxAllocSize / 2)
-				elog(ERROR, "out of memory in brin_print");
-			len *= 2;
-			out = (text*)repalloc(out, len);
-			ptr = ((char*)out) + dist;
+			StringInfoData vals;
+
+			initStringInfo(&vals);
+			format_brin_tuple_values(&vals, bdesc, tup, dtup);
+
+			appendStringInfo(&out,
+							 "Start block: %u; end block: %u; summarized: yes; tid: (%u,%u); size: %zu; placeholder: %s; empty: %s; values: %s\n",
+							 heapBlk,
+							 heapBlk + rangeEndBlk - 1,
+							 BufferGetBlockNumber(buf),
+							 off,
+							 tupSize,
+							 BrinTupleIsPlaceholder(tup) ? "true" : "false",
+							 BrinTupleIsEmptyRange(tup) ? "true" : "false",
+							 vals.data);
+			pfree(vals.data);
+		}
+		else
+		{
+			appendStringInfo(&out,
+							 "Start block: %u; end block: %u; summarized: no\n",
+							 heapBlk,
+							 heapBlk + rangeEndBlk - 1);
 		}
 
-		sprintf(ptr, "Start block: %u; end block: %u\n", heapBlk, heapBlk + rangeEndBlk - 1);
-		ptr = strchr(ptr, '\0');
-
-		for (rangeBlk = 0; rangeBlk < rangeEndBlk; rangeBlk++)
-		{
-			Page page;
-			Buffer buf;
-
-			CHECK_FOR_INTERRUPTS();
-
-			buf = ReadBuffer(heapRel, heapBlk + rangeBlk);
-			LockBuffer(buf, BUFFER_LOCK_SHARE);
-			page = BufferGetPage(buf);
-
-			while ((ptr - ((char*)out)) + 256 >= len)
-			{
-				int dist = ptr - ((char*)out);
-				if ((Size) len > MaxAllocSize / 2)
-					elog(ERROR, "out of memory in brin_print");
-				len *= 2;
-				out = (text*)repalloc(out, len);
-				ptr = ((char*)out) + dist;
-			}
-
-			sprintf(ptr, "Heap block: %u; offset: %d, free: %d\n",
-					heapBlk + rangeBlk,
-					(int) PageGetMaxOffsetNumber(page),
-					(int) PageGetFreeSpace(page));
-			ptr = strchr(ptr, '\0');
-
-			UnlockReleaseBuffer(buf);
-		}
+		if (BufferIsValid(buf))
+			LockBuffer(buf, BUFFER_LOCK_UNLOCK);
 
 		if (numBlocks - heapBlk <= pagesPerRange)
 			break;
 		heapBlk += pagesPerRange;
 	}
 
+	if (BufferIsValid(buf))
+		ReleaseBuffer(buf);
+
+	MemoryContextDelete(dtup->bt_context);
+	pfree(dtup);
+	brin_free_desc(bdesc);
 	brinRevmapTerminate(revmap);
 	brin_index_close(index);
 	table_close(heapRel, AccessShareLock);
 
 	PG_FREE_IF_COPY(name, 0);
 
-	SET_VARSIZE(out, ptr - ((char*)out));
-	PG_RETURN_POINTER(out);
+	res = cstring_to_text_with_len(out.data, out.len);
+	pfree(out.data);
+	PG_RETURN_TEXT_P(res);
 }
