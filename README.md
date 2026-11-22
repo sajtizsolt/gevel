@@ -6,7 +6,7 @@ This is a fork of the [original](http://www.sigaev.ru/git/gitweb.cgi?p=gevel.git
 
 ## Supported PostgreSQL Versions
 
-Only the currently maintained PostgreSQL versions (**15, 16, 17, 18, and 19**) are supported, with a focus on the latest release (**19**). Compatibility code for earlier PostgreSQL versions may still exist in the codebase, but it is unmaintained and untested.
+Only the currently maintained PostgreSQL versions (**15, 16, 17, 18, and 19**) are supported, with a focus on the latest release (**19**).
 
 ## Quick Start (Docker)
 
@@ -49,38 +49,55 @@ make installcheck
 
 ## Usage Examples
 
+All inspection functions accept either `text` (qualified relation name) or `regclass` (e.g., `'my_idx'::regclass` or `pg_stat_user_indexes.indexrelid`). Execution requires superuser privileges.
+
+Each `*_stat` / `gin_statpage` function also has a structured tabular `*_stat_record` variant that returns typed columns and automatically expands partitioned indexes across their leaf partitions.
+
 ### GiST
 ```sql
-SELECT gist_stat('my_gist_idx');
-SELECT gist_tree('my_gist_idx', 2);
-SELECT * FROM gist_print('my_gist_idx') AS t(level int, valid bool, box box);
+SELECT gist_stat('my_gist_idx'::regclass);
+SELECT * FROM gist_stat_record('my_gist_idx'::regclass);
+SELECT gist_tree('my_gist_idx'::regclass, 2);
+SELECT * FROM gist_print('my_gist_idx'::regclass) AS t(level int, valid bool, box box);
+-- Optional trailing (tid, target_tid) columns expose tuple and downlink/heap TIDs:
+SELECT * FROM gist_print('my_gist_idx'::regclass) AS t(level int, valid bool, box box, tid tid, target_tid tid);
 ```
 
 ### B-Tree
 ```sql
-SELECT btree_stat('my_btree_idx');
-SELECT btree_tree('my_btree_idx', 2);
-SELECT * FROM btree_print('my_btree_idx') AS t(level int, valid bool, val int);
+SELECT btree_stat('my_btree_idx'::regclass);
+SELECT * FROM btree_stat_record('my_btree_idx'::regclass);
+SELECT btree_tree('my_btree_idx'::regclass, 2);
+SELECT * FROM btree_print('my_btree_idx'::regclass) AS t(level int, valid bool, val int);
+-- Optional trailing (tid, target_tid) columns expose tuple and posting-list/downlink TIDs:
+SELECT * FROM btree_print('my_btree_idx'::regclass) AS t(level int, valid bool, val int, tid tid, target_tid tid);
 ```
 
 ### GIN
 ```sql
-SELECT gin_statpage('my_gin_idx');
-SELECT * FROM gin_stat('my_gin_idx') AS t(value text, nrow int);
-SELECT gin_count_estimate('my_gin_idx', to_tsquery('english', 'query'));
+SELECT gin_statpage('my_gin_idx'::regclass);
+SELECT * FROM gin_statpage_record('my_gin_idx'::regclass);
+SELECT * FROM gin_stat('my_gin_idx'::regclass) AS t(value text, nrow int);
+SELECT gin_count_estimate('my_gin_idx'::regclass, to_tsquery('english', 'query'));
 ```
 
 ### SP-GiST
 ```sql
-SELECT spgist_stat('my_spgist_idx');
-SELECT * FROM spgist_print('my_spgist_idx')
+SELECT spgist_stat('my_spgist_idx'::regclass);
+SELECT * FROM spgist_stat_record('my_spgist_idx'::regclass);
+SELECT * FROM spgist_print('my_spgist_idx'::regclass)
   AS t(tid tid, allthesame bool, node int, level int, tid_pointer tid, prefix point, label int, leaf point);
+-- Covering SP-GiST indexes with INCLUDE columns expose included columns after `leaf`:
+SELECT * FROM spgist_print('my_spgist_inc_idx'::regclass)
+  AS t(tid tid, allthesame bool, node int, level int, tid_pointer tid, prefix point, label int, leaf point, payload text);
 ```
 
 ### BRIN
 ```sql
-SELECT brin_stat('my_brin_idx');
-SELECT brin_print('my_brin_idx');
+SELECT brin_stat('my_brin_idx'::regclass);
+SELECT * FROM brin_stat_record('my_brin_idx'::regclass);
+SELECT brin_print('my_brin_idx'::regclass);
+SELECT * FROM brin_print_record('my_brin_idx'::regclass);
 ```
 
 ## Uninstall

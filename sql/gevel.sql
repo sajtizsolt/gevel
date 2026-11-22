@@ -305,7 +305,83 @@ VACUUM test_gin_vac;
 SELECT gin_statpage('idx_test_gin_vac');
 
 -- ================================================================
--- 8. Teardown
+-- 8. regclass Overloads, *_stat_record, TID Columns, and Edge Cases
+-- ================================================================
+-- regclass overloads
+SELECT gist_stat('idx_test_gist'::regclass) = gist_stat('idx_test_gist') AS gist_regclass_ok;
+SELECT btree_stat('idx_test_btree'::regclass) = btree_stat('idx_test_btree') AS btree_regclass_ok;
+SELECT gin_statpage('idx_test_gin_ts'::regclass) = gin_statpage('idx_test_gin_ts') AS gin_regclass_ok;
+SELECT gin_count_estimate('idx_test_gin_ts'::regclass, to_tsquery('english', 'postgresql')) = 1 AS gin_est_regclass_ok;
+SELECT spgist_stat('idx_test_spgist'::regclass) = spgist_stat('idx_test_spgist') AS spgist_regclass_ok;
+SELECT brin_stat('idx_test_brin'::regclass) = brin_stat('idx_test_brin') AS brin_regclass_ok;
+SELECT brin_print('idx_test_brin'::regclass) = brin_print('idx_test_brin') AS brin_print_regclass_ok;
+
+-- Structured *_stat_record & brin_print_record functions
+SELECT relid, levels, pages, leaf_pages, tuples, invalid_tuples, leaf_tuples, tuples_size, leaf_tuples_size, total_size
+FROM gist_stat_record('idx_test_gist'::regclass);
+
+SELECT relid, levels, pages, leaf_pages, tuples, invalid_tuples, leaf_tuples, tuples_size, leaf_tuples_size, total_size
+FROM btree_stat_record('idx_test_btree'::regclass);
+
+SELECT relid, total_pages, deleted_pages, empty_data_pages, pending_pages, entry_pages, entry_leaf_tuples_count, entry_posting_count
+FROM gin_statpage_record('idx_test_gin_ts'::regclass);
+
+SELECT relid, total_pages, deleted_pages, inner_pages, leaf_pages, empty_pages, leaf_tuples, inner_tuples
+FROM spgist_stat_record('idx_test_spgist'::regclass);
+
+SELECT relid, revmap_pages, unsummarized_ranges, regular_pages, tuples, used_space, free_space
+FROM brin_stat_record('idx_test_brin'::regclass);
+
+SELECT start_block, end_block, summarized, tid, tuple_size, placeholder, empty_range, "values"
+FROM brin_print_record('idx_test_brin'::regclass);
+
+-- Partitioned index inspection via *_stat_record
+INSERT INTO test_part VALUES (10), (20), (30);
+CREATE TABLE test_part_2 PARTITION OF test_part FOR VALUES FROM (100) TO (200);
+INSERT INTO test_part VALUES (110), (120);
+SELECT relid::text, levels, pages, leaf_pages, tuples, leaf_tuples
+FROM btree_stat_record('idx_test_part'::regclass)
+ORDER BY relid::text;
+
+-- Optional trailing (tid, target_tid) columns in gist_print and btree_print
+SELECT level, valid, b, tid, target_tid
+FROM gist_print('idx_test_gist'::regclass) AS t(level int, valid bool, b box, tid tid, target_tid tid)
+ORDER BY tid;
+
+SELECT level, valid, id, val, tid, target_tid
+FROM btree_print('idx_test_btree'::regclass) AS t(level int, valid bool, id int, val text, tid tid, target_tid tid)
+ORDER BY tid;
+
+-- B-Tree deduplication posting list expansion in btree_print
+CREATE TABLE test_btree_dedup (k int);
+INSERT INTO test_btree_dedup SELECT 42 FROM generate_series(1, 20);
+CREATE INDEX idx_test_btree_dedup ON test_btree_dedup USING btree (k);
+SELECT count(*) = 20 AS dedup_expanded_rows,
+       count(DISTINCT target_tid) = 20 AS dedup_distinct_tids
+FROM btree_print('idx_test_btree_dedup'::regclass) AS t(level int, valid bool, k int, tid tid, target_tid tid);
+SELECT leaf_tuples = 20 AS dedup_stat_leaf_tuples
+FROM btree_stat_record('idx_test_btree_dedup'::regclass);
+DROP TABLE test_btree_dedup;
+
+-- SP-GiST covering index with INCLUDE column
+CREATE TABLE test_spgist_inc (p point, payload text);
+INSERT INTO test_spgist_inc VALUES (point(1, 1), 'alpha'), (point(2, 2), 'beta');
+CREATE INDEX idx_test_spgist_inc ON test_spgist_inc USING spgist (p) INCLUDE (payload);
+SELECT level, leaf, payload
+FROM spgist_print('idx_test_spgist_inc'::regclass)
+  AS t(tid tid, allthesame bool, node int, level int, tid_pointer tid, prefix point, label int, leaf point, payload text)
+ORDER BY payload;
+DROP TABLE test_spgist_inc;
+
+-- GIN pending list (fastupdate = on) phrase query recheck lossy page count
+CREATE TABLE test_gin_phrase (doc tsvector);
+CREATE INDEX idx_test_gin_phrase ON test_gin_phrase USING gin (doc) WITH (fastupdate = on);
+INSERT INTO test_gin_phrase VALUES (to_tsvector('english', 'quick brown fox'));
+SELECT gin_count_estimate('idx_test_gin_phrase'::regclass, to_tsquery('english', 'quick <-> brown')) >= 1 AS gin_pending_phrase_ok;
+DROP TABLE test_gin_phrase;
+
+-- ================================================================
+-- 9. Teardown
 -- ================================================================
 DROP TABLE test_gist, test_gist_inc, test_btree, test_btree_inc, test_btree_multi, test_gin, test_gin_multi, test_gin_posting, test_gin_pending,
            test_gin_vac, test_spgist, test_spgist_text, test_spgist_poly, test_spgist_range, test_spgist_null, test_spgist_redir, test_brin, test_empty, test_part;
