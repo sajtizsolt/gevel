@@ -158,12 +158,11 @@ gevel_resolve_target_indexes(Oid rootOid, Oid expectedAmOid, bool keep_child_loc
 		elog(ERROR, "Index %s.%s has wrong type", ns ? ns : "", relname);
 	}
 
-	relation_close(rel, AccessShareLock);
-
 	if (relkind == RELKIND_INDEX)
 	{
 		if (keep_child_locks)
 			LockRelationOid(rootOid, AccessShareLock);
+		relation_close(rel, AccessShareLock);
 		return list_make1_oid(rootOid);
 	}
 
@@ -174,8 +173,12 @@ gevel_resolve_target_indexes(Oid rootOid, Oid expectedAmOid, bool keep_child_loc
 		foreach(lc, inh)
 		{
 			Oid		childOid = lfirst_oid(lc);
-			char	childKind = get_rel_relkind(childOid);
+			char	childKind;
 
+			if (childOid == rootOid)
+				continue;
+
+			childKind = get_rel_relkind(childOid);
 			if (childKind == RELKIND_INDEX)
 			{
 				result = lappend_oid(result, childOid);
@@ -188,6 +191,7 @@ gevel_resolve_target_indexes(Oid rootOid, Oid expectedAmOid, bool keep_child_loc
 		list_free(inh);
 	}
 
+	relation_close(rel, AccessShareLock);
 	return result;
 }
 
@@ -1437,7 +1441,7 @@ gin_count_estimate(PG_FUNCTION_ARGS) {
 
 		while ((tbmres = tbm_iterate(iter)) != NULL)
 		{
-			if (tbmres->lossy)
+			if (tbmres->ntuples < 0)
 				lossy_pages++;
 			else
 				exact_tuples += tbmres->ntuples;
