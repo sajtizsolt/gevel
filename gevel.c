@@ -1,51 +1,53 @@
 #include "postgres.h"
 
+#include "access/brin_internal.h"
+#include "access/brin_page.h"
+#include "access/brin_revmap.h"
+#include "access/brin_tuple.h"
 #include "access/genam.h"
-#include "access/xact.h"
-#include "access/gin.h"
-#include "utils/snapmgr.h"
 #include "access/gin_private.h"
-#include "access/gist.h"
 #include "access/gist_private.h"
-#include "access/gistscan.h"
-#include "access/spgist_private.h"
-#include "access/spgist.h"
-#include "utils/datum.h"
-#ifndef SGLT_GET_NEXTOFFSET
-#define SGLT_GET_NEXTOFFSET(tup) ((tup)->nextOffset)
-#endif
-#include "access/heapam.h"
-#include "catalog/index.h"
-#include "catalog/pg_am.h"
-#include "miscadmin.h"
-#include "storage/lmgr.h"
-#include "catalog/namespace.h"
-#include "tsearch/ts_utils.h"
-#include "utils/regproc.h"
-#include "utils/varlena.h"
-#include "utils/builtins.h"
-#include "utils/lsyscache.h"
-#include "utils/fmgroids.h"
-#include <fmgr.h>
-#include <funcapi.h>
-#include "utils/memutils.h"
-#include "utils/rel.h"
-#include "nodes/nodeFuncs.h"
-#include "nodes/tidbitmap.h"
-#include "catalog/pg_type.h"
+#include "access/nbtree.h"
+#include "access/relation.h"
 #include "access/relscan.h"
 #include "access/skey.h"
-#include "access/nbtree.h"
-#include "access/brin.h"
-#include "access/brin_internal.h"
-#include "access/brin_revmap.h"
-#include "access/brin_page.h"
-#include "access/brin_tuple.h"
+#include "access/spgist_private.h"
+#include "access/table.h"
+#include "catalog/index.h"
+#include "catalog/namespace.h"
+#include "catalog/pg_am.h"
 #include "catalog/pg_inherits.h"
+#include "catalog/pg_proc.h"
+#include "catalog/pg_type.h"
+#include "fmgr.h"
+#include "funcapi.h"
 #include "lib/stringinfo.h"
+#include "miscadmin.h"
+#include "nodes/nodeFuncs.h"
+#include "nodes/tidbitmap.h"
 #include "storage/bufmgr.h"
+#include "storage/lmgr.h"
+#include "tsearch/ts_utils.h"
+#include "utils/builtins.h"
+#include "utils/datum.h"
+#include "utils/fmgroids.h"
+#include "utils/lsyscache.h"
+#include "utils/memutils.h"
+#include "utils/rel.h"
+#include "utils/snapmgr.h"
+#include "utils/syscache.h"
 #include "utils/tuplestore.h"
 #include "utils/typcache.h"
+#include "utils/varlena.h"
+
+#ifdef PG_MODULE_MAGIC_EXT
+PG_MODULE_MAGIC_EXT(
+	.name = "gevel",
+	.version = "1.0"
+);
+#else
+PG_MODULE_MAGIC;
+#endif
 
 typedef struct GevelVisitedEntry
 {
@@ -118,17 +120,18 @@ gevel_visited_free(gevel_visited_hash *set)
 #define INDEX_GET_ATTR(r, i)	TupleDescAttr((r)->rd_att, (i))
 
 static Datum
-safe_index_datum(Datum val, Form_pg_attribute att)
+gevel_copy_datum(Datum val, bool typbyval, int16 typlen)
 {
-	if (att->attbyval)
+	if (typbyval)
 		return val;
-	if (att->attlen == -1)
+	if (typlen == -1)
 		return PointerGetDatum(PG_DETOAST_DATUM_COPY(val));
-	return datumCopy(val, att->attbyval, att->attlen);
+	return datumCopy(val, typbyval, typlen);
 }
 
 static void
-gevel_extract_index_attrs(Relation index, IndexTuple ituple, int max_natts,
+gevel_extract_index_attrs(Relation index, TupleDesc outTupdesc,
+						  IndexTuple ituple, int max_natts,
 						  bool force_null, Datum *dvalues, bool *nulls)
 {
 	int			idx_natts = index->rd_att->natts;
@@ -136,38 +139,38 @@ gevel_extract_index_attrs(Relation index, IndexTuple ituple, int max_natts,
 
 	for (i = 0; i < idx_natts; i++)
 	{
-		if (force_null || (i + 1 > max_natts))
+		bool	isnull = true;
+		Datum	val = (Datum) 0;
+
+		if (!force_null && (i + 1 <= max_natts))
+			val = index_getattr(ituple, i + 1, index->rd_att, &isnull);
+
+		if (isnull)
 		{
 			dvalues[i] = (Datum) 0;
 			nulls[i] = true;
 		}
 		else
 		{
-			bool	isnull;
-			Datum	val = index_getattr(ituple, i + 1, index->rd_att, &isnull);
+			Form_pg_attribute att = INDEX_GET_ATTR(index, i);
+			Form_pg_attribute out_att = TupleDescAttr(outTupdesc, i + 2);
 
-			if (isnull)
+			if (att->atttypid == CSTRINGOID && out_att->atttypid == NAMEOID)
 			{
-				dvalues[i] = (Datum) 0;
-				nulls[i] = true;
+				Name		name = (Name) palloc0(NAMEDATALEN);
+
+				namestrcpy(name, DatumGetCString(val));
+				dvalues[i] = NameGetDatum(name);
 			}
 			else
-			{
-				dvalues[i] = safe_index_datum(val, INDEX_GET_ATTR(index, i));
-				nulls[i] = false;
-			}
+				dvalues[i] = gevel_copy_datum(val, att->attbyval, att->attlen);
+			nulls[i] = false;
 		}
 	}
 }
 
-typedef struct {
-	int				maxlevel;
-	StringInfoData	out;
-	BufferAccessStrategy strategy;
-	BlockNumber		totalBlocks;
-} IdxInfo;
-
-typedef struct {
+typedef struct
+{
 	int		level;
 	uint64	numpages;
 	uint64	numleafpages;
@@ -179,39 +182,20 @@ typedef struct {
 	uint64	totalsize;
 } IdxStat;
 
-typedef struct {
-	BlockNumber blk;
-	int			level;
-	XLogRecPtr	parent_lsn;
-} GevelPrintStackElem;
-
-static inline void
-gevel_print_stack_push(GevelPrintStackElem **stack, int *len, int *cap,
-					   BlockNumber blk, int level, XLogRecPtr parent_lsn)
+typedef struct
 {
-	if (*len == *cap)
-	{
-		*cap *= 2;
-		*stack = (GevelPrintStackElem *) repalloc(*stack,
-												  sizeof(GevelPrintStackElem) * (*cap));
-	}
-	(*stack)[*len].blk = blk;
-	(*stack)[*len].level = level;
-	(*stack)[*len].parent_lsn = parent_lsn;
-	(*len)++;
-}
+	BlockNumber		blk;
+	int				level;
+	OffsetNumber	coff;
+	XLogRecPtr		parent_lsn;
+} GevelBlockStackElem;
 
-static inline bool
-gevel_gist_should_follow_right(Relation r, BlockNumber blk, Page page, XLogRecPtr parent_lsn)
+typedef struct
 {
-	if (GistFollowRight(page))
-		return true;
-	if (blk != GIST_ROOT_BLKNO && RelationNeedsWAL(r) &&
-		!XLogRecPtrIsInvalid(parent_lsn) &&
-		parent_lsn < GistPageGetNSN(page))
-		return true;
-	return false;
-}
+	GevelBlockStackElem *elems;
+	int					 len;
+	int					 cap;
+} GevelBlockStack;
 
 static inline bool
 gevel_blkno_in_range(Relation rel, BlockNumber blk, BlockNumber *totalBlocks)
@@ -221,6 +205,83 @@ gevel_blkno_in_range(Relation rel, BlockNumber blk, BlockNumber *totalBlocks)
 	if (blk >= *totalBlocks)
 		*totalBlocks = RelationGetNumberOfBlocks(rel);
 	return blk < *totalBlocks;
+}
+
+static inline void
+gevel_stack_init(GevelBlockStack *s, int initial_cap)
+{
+	s->len = 0;
+	s->cap = initial_cap;
+	s->elems = (GevelBlockStackElem *) palloc(sizeof(GevelBlockStackElem) * initial_cap);
+}
+
+static inline void
+gevel_stack_free(GevelBlockStack *s)
+{
+	if (s->elems)
+	{
+		pfree(s->elems);
+		s->elems = NULL;
+	}
+	s->len = 0;
+	s->cap = 0;
+}
+
+static inline void
+gevel_stack_push(GevelBlockStack *s, BlockNumber blk, int level,
+				 OffsetNumber coff, XLogRecPtr parent_lsn)
+{
+	if (s->len == s->cap)
+	{
+		s->cap *= 2;
+		s->elems = (GevelBlockStackElem *) repalloc(s->elems,
+													sizeof(GevelBlockStackElem) * s->cap);
+	}
+	s->elems[s->len].blk = blk;
+	s->elems[s->len].level = level;
+	s->elems[s->len].coff = coff;
+	s->elems[s->len].parent_lsn = parent_lsn;
+	s->len++;
+}
+
+static inline void
+gevel_stack_push_unvisited(GevelBlockStack *s, gevel_visited_hash *visited,
+						   Relation rel, BlockNumber *totalBlocks,
+						   BlockNumber minBlk, BlockNumber blk, int level,
+						   OffsetNumber coff, XLogRecPtr parent_lsn)
+{
+	if (blk >= minBlk &&
+		gevel_blkno_in_range(rel, blk, totalBlocks) &&
+		!gevel_visited_mark(visited, blk))
+		gevel_stack_push(s, blk, level, coff, parent_lsn);
+}
+
+static inline void
+gevel_stack_push_children(GevelBlockStack *s, gevel_visited_hash *visited,
+						  Relation rel, BlockNumber *totalBlocks,
+						  BlockNumber minBlk, const BlockNumber *children,
+						  const OffsetNumber *child_offs, int nchildren,
+						  int child_level, XLogRecPtr parent_lsn)
+{
+	int			c;
+
+	for (c = nchildren - 1; c >= 0; c--)
+		gevel_stack_push_unvisited(s, visited, rel, totalBlocks, minBlk,
+								   children[c], child_level,
+								   child_offs ? child_offs[c] : 0,
+								   parent_lsn);
+}
+
+static inline bool
+gevel_gist_should_follow_right(BlockNumber blk, Page page, XLogRecPtr parent_lsn)
+{
+	if (GistFollowRight(page))
+		return true;
+	if (blk != GIST_ROOT_BLKNO &&
+		!XLogRecPtrIsInvalid(parent_lsn) &&
+		parent_lsn < GistPageGetNSN(page))
+		return true;
+	return false;
 }
 
 static text *
@@ -250,9 +311,8 @@ gevel_get_materialized_rsinfo(PG_FUNCTION_ARGS)
 }
 
 static Tuplestorestate *
-gevel_init_materialized_srf(PG_FUNCTION_ARGS, TupleDesc tupdesc)
+gevel_init_materialized_srf(ReturnSetInfo *rsinfo, TupleDesc tupdesc)
 {
-	ReturnSetInfo  *rsinfo = gevel_get_materialized_rsinfo(fcinfo);
 	MemoryContext	per_query_ctx = rsinfo->econtext->ecxt_per_query_memory;
 	MemoryContext	oldcontext;
 	Tuplestorestate *tupstore;
@@ -335,6 +395,7 @@ gevel_resolve_index_col_type(Relation index, int colno, Oid storedType, List **e
 {
 	Oid			inputType = InvalidOid;
 	Oid			baseType;
+	List	   *local_exprs = NIL;
 
 	if (index->rd_index != NULL && colno >= 0 && colno < index->rd_index->indnatts)
 	{
@@ -344,6 +405,7 @@ gevel_resolve_index_col_type(Relation index, int colno, Oid storedType, List **e
 			inputType = get_atttype(index->rd_index->indrelid, attnum);
 		else if (attnum == 0)
 		{
+			List  **exprs_ptr = (exprs != NULL) ? exprs : &local_exprs;
 			int		expr_idx = 0;
 			int		k;
 
@@ -353,11 +415,14 @@ gevel_resolve_index_col_type(Relation index, int colno, Oid storedType, List **e
 					expr_idx++;
 			}
 
-			if (*exprs == NIL)
-				*exprs = RelationGetIndexExpressions(index);
+			if (*exprs_ptr == NIL)
+				*exprs_ptr = RelationGetIndexExpressions(index);
 
-			if (*exprs != NIL && expr_idx < list_length(*exprs))
-				inputType = exprType((Node *) list_nth(*exprs, expr_idx));
+			if (*exprs_ptr != NIL && expr_idx < list_length(*exprs_ptr))
+				inputType = exprType((Node *) list_nth(*exprs_ptr, expr_idx));
+
+			if (local_exprs != NIL)
+				list_free(local_exprs);
 		}
 	}
 
@@ -402,8 +467,8 @@ gevel_resolve_index_col_type(Relation index, int colno, Oid storedType, List **e
 		if (OidIsValid(baseType) && get_typtype(baseType) != TYPTYPE_PSEUDO)
 			return baseType;
 	}
-	else if (OidIsValid(baseType) && get_typtype(baseType) != TYPTYPE_PSEUDO)
-		return baseType;
+	else if (storedType == CSTRINGOID && baseType == NAMEOID)
+		return NAMEOID;
 
 	return storedType;
 }
@@ -477,24 +542,22 @@ gevel_build_tree_print_tupdesc(Relation index, ReturnSetInfo *rsinfo, bool *incl
 }
 
 static Buffer
-gevel_read_buffer(Relation rel, BlockNumber blkno, BufferAccessStrategy strategy)
+gevel_read_lock_buffer(Relation rel, BlockNumber blkno, BufferAccessStrategy strategy)
 {
-	return ReadBufferExtended(rel, MAIN_FORKNUM, blkno, RBM_NORMAL, strategy);
+	Buffer		buf = ReadBufferExtended(rel, MAIN_FORKNUM, blkno, RBM_NORMAL, strategy);
+
+	LockBuffer(buf, BUFFER_LOCK_SHARE);
+	return buf;
 }
 
 static Buffer
 gevel_bt_getbuf(Relation rel, BlockNumber blkno, BufferAccessStrategy strategy)
 {
-	Buffer buf = ReadBufferExtended(rel, MAIN_FORKNUM, blkno, RBM_NORMAL, strategy);
+	Buffer		buf = gevel_read_lock_buffer(rel, blkno, strategy);
 
-	LockBuffer(buf, BT_READ);
 	_bt_checkpage(rel, buf);
 	return buf;
 }
-
-static Relation checkOpenedRelation(Relation r, Oid PgAmOid);
-
-PG_MODULE_MAGIC;
 
 static void
 gevel_require_superuser(void)
@@ -513,8 +576,27 @@ gevel_resolve_index_oid(PG_FUNCTION_ARGS)
 	gevel_require_superuser();
 
 	argtype = get_fn_expr_argtype(fcinfo->flinfo, 0);
+	if (!OidIsValid(argtype) && OidIsValid(fcinfo->flinfo->fn_oid))
+	{
+		HeapTuple	proctup = SearchSysCache1(PROCOID,
+											  ObjectIdGetDatum(fcinfo->flinfo->fn_oid));
+
+		if (HeapTupleIsValid(proctup))
+		{
+			Form_pg_proc procform = (Form_pg_proc) GETSTRUCT(proctup);
+
+			if (procform->pronargs >= 1)
+				argtype = procform->proargtypes.values[0];
+			ReleaseSysCache(proctup);
+		}
+	}
+
 	if (argtype == REGCLASSOID || argtype == OIDOID)
 		return PG_GETARG_OID(0);
+	if (argtype != TEXTOID)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("could not determine argument type for gevel function")));
 
 	{
 		text	   *name = PG_GETARG_TEXT_PP(0);
@@ -527,108 +609,102 @@ gevel_resolve_index_oid(PG_FUNCTION_ARGS)
 	}
 }
 
-static List *
-gevel_resolve_target_indexes(Oid rootOid, Oid expectedAmOid, bool keep_child_locks)
+static Relation
+gevel_validate_index(Relation rel, Relation heapRel, Oid expectedAmOid, bool allowPartitioned)
 {
-	Relation	rel;
-	char		relkind;
-	Oid			relam;
-	List	   *result = NIL;
+	char		relkind = rel->rd_rel->relkind;
+	bool		is_bad_kind = (relkind != RELKIND_INDEX && relkind != RELKIND_PARTITIONED_INDEX);
+	bool		is_part = (!allowPartitioned && relkind == RELKIND_PARTITIONED_INDEX);
+	bool		no_rd_index = (!allowPartitioned && rel->rd_index == NULL);
+	bool		wrong_am = (rel->rd_rel->relam != expectedAmOid);
 
-	gevel_require_superuser();
-
-	rel = relation_open(rootOid, AccessShareLock);
-	relkind = rel->rd_rel->relkind;
-	relam = rel->rd_rel->relam;
-
-	if (relkind != RELKIND_INDEX && relkind != RELKIND_PARTITIONED_INDEX)
-	{
-		char *relname = pstrdup(RelationGetRelationName(rel));
-
-		relation_close(rel, AccessShareLock);
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is not an index", relname)));
-	}
-
-	if (relam != expectedAmOid)
+	if (is_bad_kind || is_part || no_rd_index || wrong_am)
 	{
 		char *ns = get_namespace_name(RelationGetNamespace(rel));
 		char *relname = pstrdup(RelationGetRelationName(rel));
 
 		relation_close(rel, AccessShareLock);
+		if (heapRel != NULL)
+			table_close(heapRel, AccessShareLock);
+
+		if (is_bad_kind)
+			ereport(ERROR,
+					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+					 errmsg("\"%s\" is not an index", relname)));
+		if (is_part)
+			ereport(ERROR,
+					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+					 errmsg("\"%s\" is a partitioned index; inspect individual partition indexes instead",
+							relname)));
+		if (no_rd_index)
+			ereport(ERROR,
+					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+					 errmsg("Relation %s.%s is not an index",
+							ns ? ns : "", relname)));
 		ereport(ERROR,
 				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("Index %s.%s has wrong type", ns ? ns : "", relname)));
+				 errmsg("Index %s.%s has wrong type",
+						ns ? ns : "", relname)));
 	}
 
-	if (relkind == RELKIND_INDEX)
-	{
-		relation_close(rel, keep_child_locks ? NoLock : AccessShareLock);
-		return list_make1_oid(rootOid);
-	}
-
-	{
-		List	   *inh = find_all_inheritors(rootOid, AccessShareLock, NULL);
-		ListCell   *lc;
-
-		foreach(lc, inh)
-		{
-			Oid		childOid = lfirst_oid(lc);
-			char	childKind;
-
-			if (childOid == rootOid)
-				continue;
-
-			childKind = get_rel_relkind(childOid);
-			if (childKind == RELKIND_INDEX)
-			{
-				result = lappend_oid(result, childOid);
-				if (!keep_child_locks)
-					UnlockRelationOid(childOid, AccessShareLock);
-			}
-			else
-				UnlockRelationOid(childOid, AccessShareLock);
-		}
-		list_free(inh);
-	}
-
-	relation_close(rel, AccessShareLock);
-	return result;
+	return rel;
 }
 
 static Relation
 gevel_index_open(Oid relOid, Oid expectedAmOid)
 {
-	return checkOpenedRelation(
-				index_open(relOid, AccessShareLock), expectedAmOid);
+	return gevel_validate_index(index_open(relOid, AccessShareLock),
+								NULL, expectedAmOid, false);
 }
 
 #define gevel_index_close(r)	index_close((r), AccessShareLock)
 
-#define gist_index_open(relOid)		gevel_index_open((relOid), GIST_AM_OID)
-#define gist_index_close(r)			gevel_index_close(r)
+static List *
+gevel_resolve_target_indexes(Oid rootOid, Oid expectedAmOid, bool keep_child_locks)
+{
+	Relation	rel;
+	List	   *result = NIL;
+	List	   *inh;
+	ListCell   *lc;
 
-#define gin_index_open(relOid)		gevel_index_open((relOid), GIN_AM_OID)
-#define gin_index_close(r)			gevel_index_close(r)
+	rel = gevel_validate_index(relation_open(rootOid, AccessShareLock),
+							   NULL, expectedAmOid, true);
 
-#define btree_index_open(relOid)	gevel_index_open((relOid), BTREE_AM_OID)
-#define btree_index_close(r)		gevel_index_close(r)
+	if (rel->rd_rel->relkind == RELKIND_INDEX)
+	{
+		relation_close(rel, keep_child_locks ? NoLock : AccessShareLock);
+		return list_make1_oid(rootOid);
+	}
 
-#define brin_index_close(r)			gevel_index_close(r)
+	inh = find_all_inheritors(rootOid, AccessShareLock, NULL);
+	foreach(lc, inh)
+	{
+		Oid		childOid = lfirst_oid(lc);
 
-#define spgist_index_open(relOid)	gevel_index_open((relOid), SPGIST_AM_OID)
-#define spgist_index_close(r)		gevel_index_close(r)
+		if (childOid == rootOid)
+			continue;
 
-static inline void
+		if (get_rel_relkind(childOid) == RELKIND_INDEX)
+		{
+			result = lappend_oid(result, childOid);
+			if (keep_child_locks)
+				continue;
+		}
+		UnlockRelationOid(childOid, AccessShareLock);
+	}
+	list_free(inh);
+
+	relation_close(rel, AccessShareLock);
+	return result;
+}
+
+static void
 gevel_open_heap_and_index(Oid indexOid, Oid expectedAmOid,
 						  Relation *heapRelOut, Relation *indexRelOut)
 {
 	Oid			heapOid;
 	Relation	heapRel;
 	Relation	idxRel;
-
-	gevel_require_superuser();
 
 	if (get_rel_relkind(indexOid) == RELKIND_PARTITIONED_INDEX)
 	{
@@ -653,389 +729,19 @@ gevel_open_heap_and_index(Oid indexOid, Oid expectedAmOid,
 
 	/* Strict lock hierarchy: table first, then index */
 	heapRel = table_open(heapOid, AccessShareLock);
-	idxRel = index_open(indexOid, AccessShareLock);
-
-	if (idxRel->rd_index == NULL)
-	{
-		char *ns = get_namespace_name(RelationGetNamespace(idxRel));
-		char *relname = pstrdup(RelationGetRelationName(idxRel));
-
-		index_close(idxRel, AccessShareLock);
-		table_close(heapRel, AccessShareLock);
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("Relation %s.%s is not an index",
-						ns ? ns : "", relname)));
-	}
-
-	if (idxRel->rd_rel->relam != expectedAmOid)
-	{
-		char *ns = get_namespace_name(RelationGetNamespace(idxRel));
-		char *relname = pstrdup(RelationGetRelationName(idxRel));
-
-		index_close(idxRel, AccessShareLock);
-		table_close(heapRel, AccessShareLock);
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("Index %s.%s has wrong type",
-						ns ? ns : "", relname)));
-	}
+	idxRel = gevel_validate_index(index_open(indexOid, AccessShareLock),
+								  heapRel, expectedAmOid, false);
 
 	*heapRelOut = heapRel;
 	*indexRelOut = idxRel;
 }
 
-static Relation
-checkOpenedRelation(Relation r, Oid PgAmOid)
-{
-	gevel_require_superuser();
+typedef void (*GevelStatRecordEmitFn)(ReturnSetInfo *rsinfo, Relation heapRel,
+									  Relation index, Oid idxOid);
 
-	if (r->rd_index == NULL)
-	{
-		char *ns = get_namespace_name(RelationGetNamespace(r));
-		char *relname = pstrdup(RelationGetRelationName(r));
-
-		relation_close(r, AccessShareLock);
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("Relation %s.%s is not an index",
-						ns ? ns : "", relname)));
-	}
-
-	if (r->rd_rel->relkind == RELKIND_PARTITIONED_INDEX)
-	{
-		char *relname = pstrdup(RelationGetRelationName(r));
-
-		relation_close(r, AccessShareLock);
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is a partitioned index; inspect individual partition indexes instead",
-						relname)));
-	}
-
-	if (r->rd_rel->relam != PgAmOid)
-	{
-		char *ns = get_namespace_name(RelationGetNamespace(r));
-		char *relname = pstrdup(RelationGetRelationName(r));
-
-		relation_close(r, AccessShareLock);
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("Index %s.%s has wrong type",
-						ns ? ns : "", relname)));
-	}
-
-	return r;
-}
-
-typedef struct {
-	BlockNumber		blk;
-	OffsetNumber	off;
-} GevelGistChild;
-
-static void
-gist_dumptree(Relation r, int level, BlockNumber blk, OffsetNumber coff,
-			  XLogRecPtr parent_lsn, IdxInfo *info, gevel_visited_hash *visited)
-{
-	CHECK_FOR_INTERRUPTS();
-	check_stack_depth();
-
-	for (;;)
-	{
-		Buffer			buffer;
-		Page			page;
-		IndexTuple		which;
-		ItemId			iid;
-		OffsetNumber	i,
-						maxoff;
-		int				exactFree;
-		int				freeSpace;
-		int				used;
-		int				validTuples = 0;
-		BlockNumber		rightlink;
-		XLogRecPtr		page_lsn;
-		bool			followRight;
-		bool			descend;
-		GevelGistChild	children_buf[256];
-		GevelGistChild *children = NULL;
-		int				nchildren = 0;
-
-		CHECK_FOR_INTERRUPTS();
-
-		if (!gevel_blkno_in_range(r, blk, &info->totalBlocks))
-			return;
-
-		if (gevel_visited_mark(visited, blk))
-			return;
-
-		buffer = gevel_read_buffer(r, blk, info->strategy);
-		LockBuffer(buffer, GIST_SHARE);
-		page = (Page) BufferGetPage(buffer);
-
-		if (PageIsNew(page) || GistPageIsDeleted(page))
-		{
-			UnlockReleaseBuffer(buffer);
-			return;
-		}
-
-		maxoff = PageGetMaxOffsetNumber(page);
-		descend = !GistPageIsLeaf(page) && (info->maxlevel < 0 || level < info->maxlevel);
-		if (descend && maxoff >= FirstOffsetNumber)
-			children = (maxoff <= (OffsetNumber) lengthof(children_buf))
-							? children_buf
-							: (GevelGistChild *) palloc(sizeof(GevelGistChild) * maxoff);
-
-		for (i = FirstOffsetNumber; i <= maxoff; i = OffsetNumberNext(i))
-		{
-			iid = PageGetItemId(page, i);
-			if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
-				continue;
-			validTuples++;
-
-			if (descend)
-			{
-				BlockNumber childBlk;
-
-				which = (IndexTuple) PageGetItem(page, iid);
-				/* GistTupleIsInvalid only invalidates the union key, not childBlk */
-				childBlk = ItemPointerGetBlockNumber(&(which->t_tid));
-				if (BlockNumberIsValid(childBlk))
-				{
-					children[nchildren].blk = childBlk;
-					children[nchildren].off = i;
-					nchildren++;
-				}
-			}
-		}
-
-		exactFree = (int) PageGetExactFreeSpace(page);
-		used = ((int) GIST_USABLE_PAGESIZE > exactFree) ? ((int) GIST_USABLE_PAGESIZE - exactFree) : 0;
-		freeSpace = (int) PageGetFreeSpace(page);
-		rightlink = GistPageGetOpaque(page)->rightlink;
-		page_lsn = PageGetLSN(page);
-		followRight = gevel_gist_should_follow_right(r, blk, page, parent_lsn);
-		UnlockReleaseBuffer(buffer);
-
-		appendStringInfoSpaces(&info->out, level * 4);
-		appendStringInfo(&info->out, "%d(l:%d) blk: %u numTuple: %d free: %db(%.2f%%) rightlink:%u (%s)\n",
-			coff,
-			level,
-			blk,
-			validTuples,
-			freeSpace,
-			100.0 * ((float) used) / ((float) GIST_USABLE_PAGESIZE),
-			rightlink,
-			(rightlink == InvalidBlockNumber) ? "InvalidBlockNumber" : "OK");
-
-		if (children != NULL)
-		{
-			int c;
-
-			for (c = 0; c < nchildren; c++)
-				gist_dumptree(r, level + 1, children[c].blk, children[c].off,
-							  page_lsn, info, visited);
-			if (children != children_buf)
-				pfree(children);
-		}
-
-		if (followRight && gevel_blkno_in_range(r, rightlink, &info->totalBlocks))
-		{
-			blk = rightlink;
-			continue;
-		}
-		break;
-	}
-}
-
-PG_FUNCTION_INFO_V1(gist_tree);
-Datum	gist_tree(PG_FUNCTION_ARGS);
-Datum
-gist_tree(PG_FUNCTION_ARGS)
-{
-	Oid			relOid = gevel_resolve_index_oid(fcinfo);
-	Relation	index;
-	IdxInfo		info;
-
-	index = gist_index_open(relOid);
-
-	info.maxlevel = (PG_NARGS() > 1) ? PG_GETARG_INT32(1) : -1;
-	initStringInfo(&info.out);
-	info.strategy = GetAccessStrategy(BAS_BULKREAD);
-	info.totalBlocks = RelationGetNumberOfBlocks(index);
-
-	if (info.totalBlocks > 0)
-	{
-		gevel_visited_hash *visited = gevel_visited_init(Min(info.totalBlocks, 1024));
-
-		gist_dumptree(index, 0, GIST_ROOT_BLKNO, 0, InvalidXLogRecPtr, &info, visited);
-		gevel_visited_free(visited);
-	}
-
-	FreeAccessStrategy(info.strategy);
-	gist_index_close(index);
-
-	PG_RETURN_TEXT_P(gevel_stringinfo_to_text(&info.out));
-}
-
-static void
-gevel_compute_gist_stat(Relation index, IdxStat *info)
-{
-	BlockNumber totalBlocks = RelationGetNumberOfBlocks(index);
-
-	memset(info, 0, sizeof(IdxStat));
-
-	if (totalBlocks > 0)
-	{
-		BufferAccessStrategy strategy = GetAccessStrategy(BAS_BULKREAD);
-		gevel_visited_hash *visited = gevel_visited_init(Min(totalBlocks, 1024));
-		GevelPrintStackElem *stack;
-		int			stack_len = 0;
-		int			stack_cap = 64;
-
-		stack = (GevelPrintStackElem *) palloc(sizeof(GevelPrintStackElem) * stack_cap);
-
-		if (!gevel_visited_mark(visited, GIST_ROOT_BLKNO))
-			gevel_print_stack_push(&stack, &stack_len, &stack_cap,
-								   GIST_ROOT_BLKNO, 0, InvalidXLogRecPtr);
-
-		while (stack_len > 0)
-		{
-			GevelPrintStackElem cur = stack[--stack_len];
-			Buffer		buffer;
-			Page		page;
-			IndexTuple	which;
-			ItemId		iid;
-			OffsetNumber i,
-						maxoff;
-			int			used;
-			int			freeSpace;
-			BlockNumber rightlink;
-			XLogRecPtr	page_lsn;
-			bool		followRight;
-			bool		isLeaf;
-			BlockNumber children_buf[256];
-			BlockNumber *children = NULL;
-			int			nchildren = 0;
-
-			CHECK_FOR_INTERRUPTS();
-
-			if (!gevel_blkno_in_range(index, cur.blk, &totalBlocks))
-				continue;
-
-			buffer = gevel_read_buffer(index, cur.blk, strategy);
-			LockBuffer(buffer, GIST_SHARE);
-			page = (Page) BufferGetPage(buffer);
-
-			if (PageIsNew(page) || GistPageIsDeleted(page))
-			{
-				UnlockReleaseBuffer(buffer);
-				continue;
-			}
-
-			maxoff = PageGetMaxOffsetNumber(page);
-			freeSpace = (int) PageGetExactFreeSpace(page);
-			used = ((int) GIST_USABLE_PAGESIZE > freeSpace) ? ((int) GIST_USABLE_PAGESIZE - freeSpace) : 0;
-			rightlink = GistPageGetOpaque(page)->rightlink;
-			page_lsn = PageGetLSN(page);
-			followRight = gevel_gist_should_follow_right(index, cur.blk, page, cur.parent_lsn);
-			isLeaf = GistPageIsLeaf(page);
-
-			info->numpages++;
-			info->tuplesize += used;
-			info->totalsize += BLCKSZ;
-			if (info->level < cur.level)
-				info->level = cur.level;
-
-			if (isLeaf)
-			{
-				info->numleafpages++;
-				info->leaftuplesize += used;
-				for (i = FirstOffsetNumber; i <= maxoff; i = OffsetNumberNext(i))
-				{
-					iid = PageGetItemId(page, i);
-					if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
-						continue;
-					info->numtuple++;
-					info->numleaftuple++;
-					if (ItemIdIsDead(iid))
-						info->numinvalidtuple++;
-				}
-			}
-			else
-			{
-				if (maxoff >= FirstOffsetNumber)
-					children = (maxoff <= (OffsetNumber) lengthof(children_buf))
-									? children_buf
-									: (BlockNumber *) palloc(sizeof(BlockNumber) * maxoff);
-
-				for (i = FirstOffsetNumber; i <= maxoff; i = OffsetNumberNext(i))
-				{
-					BlockNumber childBlk;
-
-					iid = PageGetItemId(page, i);
-					if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
-						continue;
-					info->numtuple++;
-					which = (IndexTuple) PageGetItem(page, iid);
-					if (GistTupleIsInvalid(which))
-						info->numinvalidtuple++;
-					/* Still descend into childBlk even when union key is invalid */
-					childBlk = ItemPointerGetBlockNumber(&(which->t_tid));
-					if (BlockNumberIsValid(childBlk))
-						children[nchildren++] = childBlk;
-				}
-			}
-
-			UnlockReleaseBuffer(buffer);
-
-			/* Push rightlink first, then children in reverse for left-to-right DFS */
-			if (followRight && gevel_blkno_in_range(index, rightlink, &totalBlocks) &&
-				!gevel_visited_mark(visited, rightlink))
-				gevel_print_stack_push(&stack, &stack_len, &stack_cap,
-									   rightlink, cur.level, cur.parent_lsn);
-
-			if (children != NULL)
-			{
-				int c;
-
-				for (c = nchildren - 1; c >= 0; c--)
-				{
-					if (gevel_blkno_in_range(index, children[c], &totalBlocks) &&
-						!gevel_visited_mark(visited, children[c]))
-						gevel_print_stack_push(&stack, &stack_len, &stack_cap,
-											   children[c], cur.level + 1, page_lsn);
-				}
-				if (children != children_buf)
-					pfree(children);
-			}
-		}
-
-		pfree(stack);
-		gevel_visited_free(visited);
-		FreeAccessStrategy(strategy);
-	}
-}
-
-PG_FUNCTION_INFO_V1(gist_stat);
-Datum	gist_stat(PG_FUNCTION_ARGS);
-Datum
-gist_stat(PG_FUNCTION_ARGS)
-{
-	Oid			relOid = gevel_resolve_index_oid(fcinfo);
-	Relation	index;
-	IdxStat		info;
-
-	index = gist_index_open(relOid);
-	gevel_compute_gist_stat(index, &info);
-	gist_index_close(index);
-
-	PG_RETURN_TEXT_P(gevel_format_idx_stat(&info));
-}
-
-PG_FUNCTION_INFO_V1(gist_stat_record);
-Datum gist_stat_record(PG_FUNCTION_ARGS);
-Datum
-gist_stat_record(PG_FUNCTION_ARGS)
+static Datum
+gevel_stat_record_common(PG_FUNCTION_ARGS, Oid amOid, bool needHeap,
+						 GevelStatRecordEmitFn emit)
 {
 	Oid				rootOid = gevel_resolve_index_oid(fcinfo);
 	ReturnSetInfo  *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
@@ -1043,75 +749,343 @@ gist_stat_record(PG_FUNCTION_ARGS)
 	ListCell	   *lc;
 
 	InitMaterializedSRF(fcinfo, 0);
-	indexes = gevel_resolve_target_indexes(rootOid, GIST_AM_OID, true);
+	indexes = gevel_resolve_target_indexes(rootOid, amOid, !needHeap);
 
 	foreach(lc, indexes)
 	{
 		Oid			idxOid = lfirst_oid(lc);
-		Relation	index = checkOpenedRelation(index_open(idxOid, NoLock), GIST_AM_OID);
-		IdxStat		info;
+		Relation	heapRel = NULL;
+		Relation	index;
 
-		gevel_compute_gist_stat(index, &info);
-		gist_index_close(index);
-		gevel_put_idx_stat_record(rsinfo, idxOid, &info);
+		if (needHeap)
+		{
+			if (!OidIsValid(IndexGetRelation(idxOid, true)))
+				continue;
+			gevel_open_heap_and_index(idxOid, amOid, &heapRel, &index);
+		}
+		else
+			index = gevel_validate_index(index_open(idxOid, NoLock),
+										 NULL, amOid, false);
+
+		emit(rsinfo, heapRel, index, idxOid);
+
+		gevel_index_close(index);
+		if (heapRel != NULL)
+			table_close(heapRel, AccessShareLock);
 	}
 
 	list_free(indexes);
 	return (Datum) 0;
 }
 
-PG_FUNCTION_INFO_V1(gist_print);
-Datum	gist_print(PG_FUNCTION_ARGS);
-Datum
-gist_print(PG_FUNCTION_ARGS)
+typedef struct
+{
+	Relation				index;
+	TupleDesc				tupdesc;
+	Tuplestorestate		   *tupstore;
+	bool					include_tids;
+	int						idx_natts;
+	BlockNumber				totalBlocks;
+	Datum				   *dvalues;
+	bool				   *nulls;
+	BufferAccessStrategy	strategy;
+	gevel_visited_hash	   *visited;
+	MemoryContext			tmpctx;
+	GevelBlockStack			stack;
+} GevelTreePrintCtx;
+
+static bool
+gevel_tree_print_begin(PG_FUNCTION_ARGS, Oid amOid, GevelTreePrintCtx *ctx)
 {
 	ReturnSetInfo  *rsinfo = gevel_get_materialized_rsinfo(fcinfo);
 	Oid				relOid = gevel_resolve_index_oid(fcinfo);
-	Relation		index;
-	bool			include_tids = false;
-	TupleDesc		tupdesc;
-	Tuplestorestate *tupstore;
-	BlockNumber		totalBlocks;
-	int				idx_natts;
 	int				out_natts;
-	Datum		   *dvalues;
-	bool		   *nulls;
-	BufferAccessStrategy strategy;
-	gevel_visited_hash *visited;
-	MemoryContext	tmpctx;
-	GevelPrintStackElem *stack;
-	int				stack_len = 0;
-	int				stack_cap = 64;
 
-	index = gist_index_open(relOid);
-	tupdesc = gevel_build_tree_print_tupdesc(index, rsinfo, &include_tids);
-	tupstore = gevel_init_materialized_srf(fcinfo, tupdesc);
+	memset(ctx, 0, sizeof(*ctx));
+	ctx->index = gevel_index_open(relOid, amOid);
+	ctx->tupdesc = gevel_build_tree_print_tupdesc(ctx->index, rsinfo, &ctx->include_tids);
+	ctx->tupstore = gevel_init_materialized_srf(rsinfo, ctx->tupdesc);
+	ctx->totalBlocks = RelationGetNumberOfBlocks(ctx->index);
 
-	totalBlocks = RelationGetNumberOfBlocks(index);
-	if (totalBlocks == 0)
+	if (ctx->totalBlocks == 0)
 	{
-		gist_index_close(index);
-		return (Datum) 0;
+		gevel_index_close(ctx->index);
+		return false;
 	}
 
-	idx_natts = index->rd_att->natts;
-	out_natts = idx_natts + (include_tids ? 4 : 2);
-	dvalues = (Datum *) palloc(out_natts * sizeof(Datum));
-	nulls = (bool *) palloc(out_natts * sizeof(bool));
+	ctx->idx_natts = ctx->index->rd_att->natts;
+	out_natts = ctx->idx_natts + (ctx->include_tids ? 4 : 2);
+	ctx->dvalues = (Datum *) palloc(out_natts * sizeof(Datum));
+	ctx->nulls = (bool *) palloc(out_natts * sizeof(bool));
+	ctx->strategy = GetAccessStrategy(BAS_BULKREAD);
+	ctx->visited = gevel_visited_init(Min(ctx->totalBlocks, 1024));
+	ctx->tmpctx = AllocSetContextCreate(CurrentMemoryContext,
+										"gevel_tree_print_per_tuple",
+										ALLOCSET_DEFAULT_SIZES);
+	gevel_stack_init(&ctx->stack, 64);
+	return true;
+}
+
+static void
+gevel_tree_print_end(GevelTreePrintCtx *ctx)
+{
+	gevel_stack_free(&ctx->stack);
+	pfree(ctx->dvalues);
+	pfree(ctx->nulls);
+	MemoryContextDelete(ctx->tmpctx);
+	gevel_visited_free(ctx->visited);
+	FreeAccessStrategy(ctx->strategy);
+	gevel_index_close(ctx->index);
+}
+
+/* ================================================================
+ * GiST inspection functions
+ * ================================================================ */
+
+/*
+ * Depth-first walk for GiST statistics collection (stat_out != NULL)
+ * and tree structure dump (tree_out != NULL).
+ */
+static void
+gevel_gist_walk(Relation index, int maxlevel, IdxStat *stat_out, StringInfo tree_out)
+{
+	BlockNumber			 totalBlocks = RelationGetNumberOfBlocks(index);
+	BufferAccessStrategy strategy;
+	gevel_visited_hash	*visited;
+	GevelBlockStack		 stack;
+
+	if (stat_out != NULL)
+		memset(stat_out, 0, sizeof(IdxStat));
+
+	if (totalBlocks == 0)
+		return;
+
 	strategy = GetAccessStrategy(BAS_BULKREAD);
 	visited = gevel_visited_init(Min(totalBlocks, 1024));
-	tmpctx = AllocSetContextCreate(CurrentMemoryContext,
-								   "gist_print_per_tuple",
-								   ALLOCSET_DEFAULT_SIZES);
-	stack = (GevelPrintStackElem *) palloc(sizeof(GevelPrintStackElem) * stack_cap);
+	gevel_stack_init(&stack, 64);
+	gevel_stack_push_unvisited(&stack, visited, index, &totalBlocks, 0,
+							   GIST_ROOT_BLKNO, 0, 0, InvalidXLogRecPtr);
 
-	if (!gevel_visited_mark(visited, GIST_ROOT_BLKNO))
-		gevel_print_stack_push(&stack, &stack_len, &stack_cap,
-							   GIST_ROOT_BLKNO, 1, InvalidXLogRecPtr);
-
-	while (stack_len > 0)
+	while (stack.len > 0)
 	{
-		GevelPrintStackElem cur = stack[--stack_len];
+		GevelBlockStackElem cur = stack.elems[--stack.len];
+		Buffer				buffer;
+		Page				page;
+		OffsetNumber		i,
+							maxoff;
+		int					exactFree;
+		int					freeSpace = 0;
+		int					used;
+		int					validTuples = 0;
+		BlockNumber			rightlink;
+		XLogRecPtr			page_lsn;
+		bool				followRight;
+		bool				isLeaf;
+		bool				descend;
+		BlockNumber			child_blks_buf[256];
+		OffsetNumber		child_offs_buf[256];
+		BlockNumber		   *child_blks = NULL;
+		OffsetNumber	   *child_offs = NULL;
+		int					nchildren = 0;
+
+		CHECK_FOR_INTERRUPTS();
+
+		buffer = gevel_read_lock_buffer(index, cur.blk, strategy);
+		page = (Page) BufferGetPage(buffer);
+
+		if (PageIsNew(page) || GistPageIsDeleted(page))
+		{
+			UnlockReleaseBuffer(buffer);
+			continue;
+		}
+
+		maxoff = PageGetMaxOffsetNumber(page);
+		exactFree = (int) PageGetExactFreeSpace(page);
+		used = ((int) GIST_USABLE_PAGESIZE > exactFree)
+				   ? ((int) GIST_USABLE_PAGESIZE - exactFree)
+				   : 0;
+		if (tree_out != NULL)
+			freeSpace = (int) PageGetFreeSpace(page);
+		rightlink = GistPageGetOpaque(page)->rightlink;
+		page_lsn = PageGetLSN(page);
+		followRight = gevel_gist_should_follow_right(cur.blk, page, cur.parent_lsn);
+		isLeaf = GistPageIsLeaf(page);
+		descend = !isLeaf && (maxlevel < 0 || cur.level < maxlevel);
+
+		if (stat_out != NULL)
+		{
+			stat_out->numpages++;
+			stat_out->tuplesize += used;
+			stat_out->totalsize += BLCKSZ;
+			if (stat_out->level < cur.level)
+				stat_out->level = cur.level;
+			if (isLeaf)
+			{
+				stat_out->numleafpages++;
+				stat_out->leaftuplesize += used;
+			}
+		}
+
+		if (descend && maxoff >= FirstOffsetNumber)
+		{
+			if (maxoff <= (OffsetNumber) lengthof(child_blks_buf))
+			{
+				child_blks = child_blks_buf;
+				child_offs = tree_out ? child_offs_buf : NULL;
+			}
+			else
+			{
+				child_blks = (BlockNumber *) palloc(sizeof(BlockNumber) * maxoff);
+				child_offs = tree_out ? (OffsetNumber *) palloc(sizeof(OffsetNumber) * maxoff) : NULL;
+			}
+		}
+
+		for (i = FirstOffsetNumber; i <= maxoff; i = OffsetNumberNext(i))
+		{
+			ItemId iid = PageGetItemId(page, i);
+
+			if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
+				continue;
+
+			validTuples++;
+
+			if (isLeaf)
+			{
+				if (stat_out != NULL)
+				{
+					stat_out->numtuple++;
+					stat_out->numleaftuple++;
+					if (ItemIdIsDead(iid))
+						stat_out->numinvalidtuple++;
+				}
+			}
+			else if (stat_out != NULL || descend)
+			{
+				IndexTuple which = (IndexTuple) PageGetItem(page, iid);
+
+				if (stat_out != NULL)
+				{
+					stat_out->numtuple++;
+					if (GistTupleIsInvalid(which))
+						stat_out->numinvalidtuple++;
+				}
+				if (descend)
+				{
+					/* GistTupleIsInvalid only invalidates the union key, not childBlk */
+					BlockNumber childBlk = ItemPointerGetBlockNumber(&(which->t_tid));
+
+					if (BlockNumberIsValid(childBlk))
+					{
+						child_blks[nchildren] = childBlk;
+						if (child_offs != NULL)
+							child_offs[nchildren] = i;
+						nchildren++;
+					}
+				}
+			}
+		}
+
+		UnlockReleaseBuffer(buffer);
+
+		if (tree_out != NULL)
+		{
+			appendStringInfoSpaces(tree_out, cur.level * 4);
+			appendStringInfo(tree_out,
+							 "%d(l:%d) blk: %u numTuple: %d free: %db(%.2f%%) rightlink:%u (%s)\n",
+							 cur.coff, cur.level, cur.blk, validTuples, freeSpace,
+							 100.0 * ((float) used) / ((float) GIST_USABLE_PAGESIZE),
+							 rightlink,
+							 (rightlink == InvalidBlockNumber) ? "InvalidBlockNumber" : "OK");
+		}
+
+		/* Push rightlink first, then children in reverse for left-to-right DFS */
+		if (followRight)
+			gevel_stack_push_unvisited(&stack, visited, index, &totalBlocks, 0,
+									   rightlink, cur.level, cur.coff, cur.parent_lsn);
+
+		if (child_blks != NULL)
+		{
+			gevel_stack_push_children(&stack, visited, index, &totalBlocks, 0,
+									  child_blks, child_offs, nchildren,
+									  cur.level + 1, page_lsn);
+			if (child_blks != child_blks_buf)
+			{
+				pfree(child_blks);
+				if (child_offs != NULL)
+					pfree(child_offs);
+			}
+		}
+	}
+
+	gevel_stack_free(&stack);
+	gevel_visited_free(visited);
+	FreeAccessStrategy(strategy);
+}
+
+PG_FUNCTION_INFO_V1(gist_tree);
+Datum
+gist_tree(PG_FUNCTION_ARGS)
+{
+	Oid				relOid = gevel_resolve_index_oid(fcinfo);
+	Relation		index = gevel_index_open(relOid, GIST_AM_OID);
+	int				maxlevel = (PG_NARGS() > 1) ? PG_GETARG_INT32(1) : -1;
+	StringInfoData	out;
+
+	initStringInfo(&out);
+	gevel_gist_walk(index, maxlevel, NULL, &out);
+	gevel_index_close(index);
+
+	PG_RETURN_TEXT_P(gevel_stringinfo_to_text(&out));
+}
+
+static void
+gevel_emit_gist_stat_record(ReturnSetInfo *rsinfo,
+							Relation heapRel pg_attribute_unused(),
+							Relation index, Oid idxOid)
+{
+	IdxStat info;
+
+	gevel_gist_walk(index, -1, &info, NULL);
+	gevel_put_idx_stat_record(rsinfo, idxOid, &info);
+}
+
+PG_FUNCTION_INFO_V1(gist_stat);
+Datum
+gist_stat(PG_FUNCTION_ARGS)
+{
+	Oid			relOid = gevel_resolve_index_oid(fcinfo);
+	Relation	index = gevel_index_open(relOid, GIST_AM_OID);
+	IdxStat		info;
+
+	gevel_gist_walk(index, -1, &info, NULL);
+	gevel_index_close(index);
+
+	PG_RETURN_TEXT_P(gevel_format_idx_stat(&info));
+}
+
+PG_FUNCTION_INFO_V1(gist_stat_record);
+Datum
+gist_stat_record(PG_FUNCTION_ARGS)
+{
+	return gevel_stat_record_common(fcinfo, GIST_AM_OID, false,
+									gevel_emit_gist_stat_record);
+}
+
+PG_FUNCTION_INFO_V1(gist_print);
+Datum
+gist_print(PG_FUNCTION_ARGS)
+{
+	GevelTreePrintCtx ctx;
+
+	if (!gevel_tree_print_begin(fcinfo, GIST_AM_OID, &ctx))
+		return (Datum) 0;
+
+	gevel_stack_push_unvisited(&ctx.stack, ctx.visited, ctx.index, &ctx.totalBlocks, 0,
+							   GIST_ROOT_BLKNO, 1, 0, InvalidXLogRecPtr);
+
+	while (ctx.stack.len > 0)
+	{
+		GevelBlockStackElem cur = ctx.stack.elems[--ctx.stack.len];
 		Buffer				buffer;
 		Page				page;
 		PGAlignedBlock		pageCopy;
@@ -1129,8 +1103,7 @@ gist_print(PG_FUNCTION_ARGS)
 
 		CHECK_FOR_INTERRUPTS();
 
-		buffer = gevel_read_buffer(index, cur.blk, strategy);
-		LockBuffer(buffer, GIST_SHARE);
+		buffer = gevel_read_lock_buffer(ctx.index, cur.blk, ctx.strategy);
 		page = (Page) BufferGetPage(buffer);
 
 		if (PageIsNew(page) || GistPageIsDeleted(page))
@@ -1146,11 +1119,11 @@ gist_print(PG_FUNCTION_ARGS)
 		maxoff = PageGetMaxOffsetNumber(p);
 		isLeaf = GistPageIsLeaf(p);
 		page_lsn = PageGetLSN(p);
-		followRight = gevel_gist_should_follow_right(index, cur.blk, p, cur.parent_lsn);
+		followRight = gevel_gist_should_follow_right(cur.blk, p, cur.parent_lsn);
 		rightlink = GistPageGetOpaque(p)->rightlink;
 		key_natts = isLeaf
-						? idx_natts
-						: IndexRelationGetNumberOfKeyAttributes(index);
+						? ctx.idx_natts
+						: IndexRelationGetNumberOfKeyAttributes(ctx.index);
 
 		if (!isLeaf && maxoff >= FirstOffsetNumber)
 			children = (maxoff <= (OffsetNumber) lengthof(children_buf))
@@ -1178,68 +1151,59 @@ gist_print(PG_FUNCTION_ARGS)
 			{
 				BlockNumber downlink = ItemPointerGetBlockNumber(&(ituple->t_tid));
 
-				if (gevel_blkno_in_range(index, downlink, &totalBlocks))
+				if (BlockNumberIsValid(downlink))
 					children[nchildren++] = downlink;
 			}
 
-			MemoryContextReset(tmpctx);
-			oldcontext = MemoryContextSwitchTo(tmpctx);
+			MemoryContextReset(ctx.tmpctx);
+			oldcontext = MemoryContextSwitchTo(ctx.tmpctx);
 
-			dvalues[0] = Int32GetDatum(cur.level);
-			nulls[0] = false;
-			dvalues[1] = BoolGetDatum(isValid);
-			nulls[1] = false;
+			ctx.dvalues[0] = Int32GetDatum(cur.level);
+			ctx.nulls[0] = false;
+			ctx.dvalues[1] = BoolGetDatum(isValid);
+			ctx.nulls[1] = false;
 
-			gevel_extract_index_attrs(index, ituple, key_natts, isInvalidKey,
-									  dvalues + 2, nulls + 2);
+			gevel_extract_index_attrs(ctx.index, ctx.tupdesc, ituple, key_natts,
+									  isInvalidKey, ctx.dvalues + 2, ctx.nulls + 2);
 
-			if (include_tids)
+			if (ctx.include_tids)
 			{
-				int base = idx_natts + 2;
+				int base = ctx.idx_natts + 2;
 
 				ItemPointerSet(&tup_tid, cur.blk, off);
 				target_tid = ituple->t_tid;
 
-				dvalues[base] = PointerGetDatum(&tup_tid);
-				nulls[base] = false;
-				dvalues[base + 1] = PointerGetDatum(&target_tid);
-				nulls[base + 1] = false;
+				ctx.dvalues[base] = PointerGetDatum(&tup_tid);
+				ctx.nulls[base] = false;
+				ctx.dvalues[base + 1] = PointerGetDatum(&target_tid);
+				ctx.nulls[base + 1] = false;
 			}
 
 			MemoryContextSwitchTo(oldcontext);
-			tuplestore_putvalues(tupstore, rsinfo->setDesc, dvalues, nulls);
+			tuplestore_putvalues(ctx.tupstore, ctx.tupdesc, ctx.dvalues, ctx.nulls);
 		}
 
 		/* Push rightlink first, then children in reverse so DFS visits children left-to-right */
-		if (followRight && gevel_blkno_in_range(index, rightlink, &totalBlocks) &&
-			!gevel_visited_mark(visited, rightlink))
-			gevel_print_stack_push(&stack, &stack_len, &stack_cap,
-								   rightlink, cur.level, cur.parent_lsn);
+		if (followRight)
+			gevel_stack_push_unvisited(&ctx.stack, ctx.visited, ctx.index, &ctx.totalBlocks, 0,
+									   rightlink, cur.level, 0, cur.parent_lsn);
 
 		if (children != NULL)
 		{
-			int c;
-
-			for (c = nchildren - 1; c >= 0; c--)
-			{
-				if (!gevel_visited_mark(visited, children[c]))
-					gevel_print_stack_push(&stack, &stack_len, &stack_cap,
-										   children[c], cur.level + 1, page_lsn);
-			}
+			gevel_stack_push_children(&ctx.stack, ctx.visited, ctx.index, &ctx.totalBlocks, 0,
+									  children, NULL, nchildren, cur.level + 1, page_lsn);
 			if (children != children_buf)
 				pfree(children);
 		}
 	}
 
-	pfree(stack);
-	pfree(dvalues);
-	pfree(nulls);
-	MemoryContextDelete(tmpctx);
-	gevel_visited_free(visited);
-	FreeAccessStrategy(strategy);
-	gist_index_close(index);
+	gevel_tree_print_end(&ctx);
 	return (Datum) 0;
 }
+
+/* ================================================================
+ * GIN inspection functions
+ * ================================================================ */
 
 static uint64
 ginDataLeafPageCountItems(Page page)
@@ -1268,68 +1232,76 @@ ginDataLeafPageCountItems(Page page)
 	return (uint64) GinPageGetOpaque(page)->maxoff;
 }
 
-PG_FUNCTION_INFO_V1(gin_stat);
-Datum	gin_stat(PG_FUNCTION_ARGS);
-Datum
-gin_stat(PG_FUNCTION_ARGS)
+static int32
+gevel_gin_count_posting_tree(Relation index, BlockNumber rootblkno,
+							 BlockNumber *totalBlocks,
+							 BufferAccessStrategy strategy)
 {
-	ReturnSetInfo  *rsinfo = gevel_get_materialized_rsinfo(fcinfo);
-	Oid				relOid = gevel_resolve_index_oid(fcinfo);
-	int				attnum = (PG_NARGS() == 2) ? PG_GETARG_INT32(1) : 0;
-	Relation		index = gin_index_open(relOid);
-	GinState		ginstate;
-	Form_pg_attribute att;
-	TupleDesc		tupdesc;
-	Tuplestorestate *tupstore;
-	BufferAccessStrategy strategy;
-	BlockNumber		totalBlocks;
-	BlockNumber		blkno;
-	gevel_visited_hash *visited_entry;
-	MemoryContext	tmpctx;
-	MemoryContext	oldcontext;
-	PGAlignedBlock	pageCopy;
-	bool			have_page = false;
-	OffsetNumber	target_attnum;
-	Datum			values[2];
-	bool			nulls[2];
+	GinBtreeData		btree;
+	GinBtreeStack	   *stack;
+	uint64				totalRows = 0;
+	gevel_visited_hash *visited = gevel_visited_init(16);
+	Buffer				curbuf;
+	bool				is_stack_buf = true;
 
-	if (attnum < 0 || attnum >= index->rd_att->natts)
+#if PG_VERSION_NUM >= 170000
+	stack = ginScanBeginPostingTree(&btree, index, rootblkno);
+#else
+	stack = ginScanBeginPostingTree(&btree, index, rootblkno, NULL);
+#endif
+	curbuf = stack->buffer;
+	for (;;)
 	{
-		gin_index_close(index);
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("Wrong column's number")));
+		Page		dpage = BufferGetPage(curbuf);
+		BlockNumber dblkno = BufferGetBlockNumber(curbuf);
+		BlockNumber dnextblk = InvalidBlockNumber;
+		bool		stop = false;
+
+		CHECK_FOR_INTERRUPTS();
+		if (gevel_visited_mark(visited, dblkno) || PageIsNew(dpage))
+			stop = true;
+		else
+		{
+			if (!GinPageIsDeleted(dpage) && GinPageIsLeaf(dpage))
+				totalRows += ginDataLeafPageCountItems(dpage);
+
+			if (GinPageRightMost(dpage))
+				stop = true;
+			else
+				dnextblk = GinPageGetOpaque(dpage)->rightlink;
+		}
+
+		LockBuffer(curbuf, GIN_UNLOCK);
+		if (!is_stack_buf)
+			ReleaseBuffer(curbuf);
+
+		if (stop || dnextblk < GIN_ROOT_BLKNO ||
+			!gevel_blkno_in_range(index, dnextblk, totalBlocks))
+			break;
+
+		curbuf = gevel_read_lock_buffer(index, dnextblk, strategy);
+		is_stack_buf = false;
 	}
+	gevel_visited_free(visited);
+	freeGinBtreeStack(stack);
+	return (totalRows > PG_INT32_MAX) ? PG_INT32_MAX : (int32) totalRows;
+}
 
-	initGinState(&ginstate, index);
-	att = INDEX_GET_ATTR(index, attnum);
+/*
+ * Descend internal GIN entry pages using binary search on target_attnum
+ * and copy the first leaf page into pageCopy.
+ */
+static bool
+gevel_gin_find_first_leaf(Relation index, GinState *ginstate,
+						  OffsetNumber target_attnum, BlockNumber *totalBlocks,
+						  BufferAccessStrategy strategy,
+						  gevel_visited_hash *visited_entry,
+						  PGAlignedBlock *pageCopy)
+{
+	BlockNumber blkno = GIN_ROOT_BLKNO;
 
-	oldcontext = MemoryContextSwitchTo(rsinfo->econtext->ecxt_per_query_memory);
-	tupdesc = CreateTemplateTupleDesc(2);
-	TupleDescInitEntry(tupdesc, 1, "value",
-					   att->atttypid, att->atttypmod, att->attndims);
-	TupleDescInitEntry(tupdesc, 2, "nrow", INT4OID, -1, 0);
-	MemoryContextSwitchTo(oldcontext);
-
-	tupstore = gevel_init_materialized_srf(fcinfo, tupdesc);
-
-	totalBlocks = RelationGetNumberOfBlocks(index);
-	if (totalBlocks <= GIN_ROOT_BLKNO)
-	{
-		gin_index_close(index);
-		return (Datum) 0;
-	}
-
-	strategy = GetAccessStrategy(BAS_BULKREAD);
-	visited_entry = gevel_visited_init(64);
-	tmpctx = AllocSetContextCreate(CurrentMemoryContext,
-								   "gin_stat_per_tuple",
-								   ALLOCSET_DEFAULT_SIZES);
-	target_attnum = (OffsetNumber) (attnum + 1);
-	blkno = GIN_ROOT_BLKNO;
-
-	/* Descend internal entry pages using binary search on attnum */
-	while (gevel_blkno_in_range(index, blkno, &totalBlocks))
+	while (blkno >= GIN_ROOT_BLKNO &&
+		   gevel_blkno_in_range(index, blkno, totalBlocks))
 	{
 		Buffer			buffer;
 		Page			page;
@@ -1341,16 +1313,15 @@ gin_stat(PG_FUNCTION_ARGS)
 		CHECK_FOR_INTERRUPTS();
 
 		if (gevel_visited_mark(visited_entry, blkno))
-			break;
+			return false;
 
-		buffer = gevel_read_buffer(index, blkno, strategy);
-		LockBuffer(buffer, GIN_SHARE);
+		buffer = gevel_read_lock_buffer(index, blkno, strategy);
 		page = BufferGetPage(buffer);
 
 		if (PageIsNew(page))
 		{
 			UnlockReleaseBuffer(buffer);
-			break;
+			return false;
 		}
 
 		if (GinPageIsDeleted(page))
@@ -1359,30 +1330,29 @@ gin_stat(PG_FUNCTION_ARGS)
 			nextblk = GinPageGetOpaque(page)->rightlink;
 			UnlockReleaseBuffer(buffer);
 			if (rightmost)
-				break;
+				return false;
 			blkno = nextblk;
 			continue;
 		}
 
 		if (GinPageIsLeaf(page))
 		{
-			memcpy(pageCopy.data, page, BLCKSZ);
+			memcpy(pageCopy->data, page, BLCKSZ);
 			UnlockReleaseBuffer(buffer);
-			have_page = true;
-			break;
+			return true;
 		}
 
 		maxoff = PageGetMaxOffsetNumber(page);
 		if (maxoff < FirstOffsetNumber)
 		{
 			UnlockReleaseBuffer(buffer);
-			break;
+			return false;
 		}
 
 		rightmost = GinPageRightMost(page);
 		nextblk = GinPageGetOpaque(page)->rightlink;
 
-		if (attnum == 0)
+		if (target_attnum == FirstOffsetNumber)
 		{
 			chosen_off = FirstOffsetNumber;
 		}
@@ -1397,14 +1367,12 @@ gin_stat(PG_FUNCTION_ARGS)
 				OffsetNumber	mid = lo + (hi - lo) / 2;
 				ItemId			iid = PageGetItemId(page, mid);
 				IndexTuple		itup;
-				OffsetNumber	tup_attnum;
 
 				if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
 					break;
 				itup = (IndexTuple) PageGetItem(page, iid);
-				tup_attnum = gintuple_get_attrnum(&ginstate, itup);
 
-				if (tup_attnum >= target_attnum)
+				if (gintuple_get_attrnum(ginstate, itup) >= target_attnum)
 				{
 					found = mid;
 					if (mid == FirstOffsetNumber)
@@ -1434,13 +1402,77 @@ gin_stat(PG_FUNCTION_ARGS)
 			if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
 			{
 				UnlockReleaseBuffer(buffer);
-				break;
+				return false;
 			}
 			itup = (IndexTuple) PageGetItem(page, iid);
 			blkno = GinItemPointerGetBlockNumber(&itup->t_tid);
 		}
 		UnlockReleaseBuffer(buffer);
 	}
+
+	return false;
+}
+
+PG_FUNCTION_INFO_V1(gin_stat);
+Datum
+gin_stat(PG_FUNCTION_ARGS)
+{
+	ReturnSetInfo  *rsinfo = gevel_get_materialized_rsinfo(fcinfo);
+	Oid				relOid = gevel_resolve_index_oid(fcinfo);
+	int				attnum = (PG_NARGS() == 2) ? PG_GETARG_INT32(1) : 0;
+	Relation		index = gevel_index_open(relOid, GIN_AM_OID);
+	GinState		ginstate;
+	Form_pg_attribute att;
+	TupleDesc		tupdesc;
+	Tuplestorestate *tupstore;
+	BufferAccessStrategy strategy;
+	BlockNumber		totalBlocks;
+	gevel_visited_hash *visited_entry;
+	MemoryContext	tmpctx;
+	MemoryContext	oldcontext;
+	PGAlignedBlock	pageCopy;
+	bool			have_page;
+	OffsetNumber	target_attnum;
+	Datum			values[2];
+	bool			nulls[2];
+
+	if (attnum < 0 || attnum >= index->rd_att->natts)
+	{
+		gevel_index_close(index);
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("Wrong column's number")));
+	}
+
+	initGinState(&ginstate, index);
+	att = INDEX_GET_ATTR(index, attnum);
+
+	oldcontext = MemoryContextSwitchTo(rsinfo->econtext->ecxt_per_query_memory);
+	tupdesc = CreateTemplateTupleDesc(2);
+	TupleDescInitEntry(tupdesc, 1, "value",
+					   att->atttypid, att->atttypmod, att->attndims);
+	TupleDescInitEntry(tupdesc, 2, "nrow", INT4OID, -1, 0);
+	MemoryContextSwitchTo(oldcontext);
+
+	tupstore = gevel_init_materialized_srf(rsinfo, tupdesc);
+
+	totalBlocks = RelationGetNumberOfBlocks(index);
+	if (totalBlocks <= GIN_ROOT_BLKNO)
+	{
+		gevel_index_close(index);
+		return (Datum) 0;
+	}
+
+	strategy = GetAccessStrategy(BAS_BULKREAD);
+	visited_entry = gevel_visited_init(64);
+	tmpctx = AllocSetContextCreate(CurrentMemoryContext,
+								   "gin_stat_per_tuple",
+								   ALLOCSET_DEFAULT_SIZES);
+	target_attnum = (OffsetNumber) (attnum + 1);
+
+	have_page = gevel_gin_find_first_leaf(index, &ginstate, target_attnum,
+										  &totalBlocks, strategy,
+										  visited_entry, &pageCopy);
 
 	/* Scan entry leaf pages from the copied page without holding buffer locks */
 	while (have_page)
@@ -1459,7 +1491,7 @@ gin_stat(PG_FUNCTION_ARGS)
 				ItemId			iid = PageGetItemId(p, off);
 				IndexTuple		itup;
 				OffsetNumber	tup_attnum;
-				GinNullCategory	category;
+				GinNullCategory category;
 				Datum			key;
 
 				CHECK_FOR_INTERRUPTS();
@@ -1489,88 +1521,34 @@ gin_stat(PG_FUNCTION_ARGS)
 				{
 					MemoryContext tupctx = MemoryContextSwitchTo(tmpctx);
 
-					values[0] = safe_index_datum(key, att);
+					values[0] = gevel_copy_datum(key, att->attbyval, att->attlen);
 					MemoryContextSwitchTo(tupctx);
 					nulls[0] = false;
 				}
 
 				nulls[1] = false;
 				if (GinIsPostingTree(itup))
-				{
-					BlockNumber			rootblkno = GinGetPostingTree(itup);
-					GinBtreeData		btree;
-					GinBtreeStack	   *stack;
-					uint64				totalRows = 0;
-					gevel_visited_hash *visited_data = gevel_visited_init(16);
-					Buffer				curbuf;
-					bool				is_stack_buf = true;
-
-#if PG_VERSION_NUM >= 170000
-					stack = ginScanBeginPostingTree(&btree, index, rootblkno);
-#else
-					stack = ginScanBeginPostingTree(&btree, index, rootblkno, NULL);
-#endif
-					curbuf = stack->buffer;
-					for (;;)
-					{
-						Page		dpage = BufferGetPage(curbuf);
-						BlockNumber	dblkno = BufferGetBlockNumber(curbuf);
-						BlockNumber	dnextblk;
-						bool		drightmost;
-
-						CHECK_FOR_INTERRUPTS();
-						if (gevel_visited_mark(visited_data, dblkno))
-						{
-							LockBuffer(curbuf, GIN_UNLOCK);
-							if (!is_stack_buf)
-								ReleaseBuffer(curbuf);
-							break;
-						}
-
-						if (!PageIsNew(dpage) && !GinPageIsDeleted(dpage) &&
-							GinPageIsLeaf(dpage))
-							totalRows += ginDataLeafPageCountItems(dpage);
-
-						drightmost = GinPageRightMost(dpage);
-						dnextblk = GinPageGetOpaque(dpage)->rightlink;
-						LockBuffer(curbuf, GIN_UNLOCK);
-						if (!is_stack_buf)
-							ReleaseBuffer(curbuf);
-
-						if (drightmost || !gevel_blkno_in_range(index, dnextblk, &totalBlocks))
-							break;
-
-						curbuf = gevel_read_buffer(index, dnextblk, strategy);
-						LockBuffer(curbuf, GIN_SHARE);
-						is_stack_buf = false;
-					}
-					gevel_visited_free(visited_data);
-					freeGinBtreeStack(stack);
-					values[1] = Int32GetDatum((totalRows > PG_INT32_MAX)
-											  ? PG_INT32_MAX
-											  : (int32) totalRows);
-				}
+					values[1] = Int32GetDatum(
+						gevel_gin_count_posting_tree(index, GinGetPostingTree(itup),
+													 &totalBlocks, strategy));
 				else
-				{
 					values[1] = Int32GetDatum(GinGetNPosting(itup));
-				}
 
-				tuplestore_putvalues(tupstore, rsinfo->setDesc, values, nulls);
+				tuplestore_putvalues(tupstore, tupdesc, values, nulls);
 			}
 		}
 
 		have_page = false;
-		if (done || rightmost || !gevel_blkno_in_range(index, nextblk, &totalBlocks))
+		if (done || rightmost || nextblk < GIN_ROOT_BLKNO ||
+			!gevel_blkno_in_range(index, nextblk, &totalBlocks))
 			break;
 		if (gevel_visited_mark(visited_entry, nextblk))
 			break;
 
 		{
-			Buffer	buffer = gevel_read_buffer(index, nextblk, strategy);
-			Page	page;
+			Buffer	buffer = gevel_read_lock_buffer(index, nextblk, strategy);
+			Page	page = BufferGetPage(buffer);
 
-			LockBuffer(buffer, GIN_SHARE);
-			page = BufferGetPage(buffer);
 			if (!PageIsNew(page))
 			{
 				memcpy(pageCopy.data, page, BLCKSZ);
@@ -1583,12 +1561,265 @@ gin_stat(PG_FUNCTION_ARGS)
 	MemoryContextDelete(tmpctx);
 	gevel_visited_free(visited_entry);
 	FreeAccessStrategy(strategy);
-	gin_index_close(index);
+	gevel_index_close(index);
 	return (Datum) 0;
 }
 
+typedef struct GinPageStat
+{
+	uint32	totalPages;
+	uint32	deletedPages;
+	uint32	emptyDataPages;
+	uint32	pendingPages;
+	uint32	entryPages;
+	uint32	dataPages;
+	uint32	dataInnerPages;
+	uint32	dataLeafPages;
+	uint32	entryInnerPages;
+	uint32	entryLeafPages;
+	uint64	dataInnerFreeSpace;
+	uint64	dataLeafFreeSpace;
+	uint64	dataInnerTuplesCount;
+	uint64	dataLeafIptrsCount;
+	uint64	entryInnerFreeSpace;
+	uint64	entryLeafFreeSpace;
+	uint64	entryInnerTuplesCount;
+	uint64	entryLeafTuplesCount;
+	uint64	entryPostingSize;
+	uint64	entryPostingCount;
+	uint64	entryAttrSize;
+} GinPageStat;
+
+static void
+gevel_compute_gin_statpage(Relation index, GinPageStat *st)
+{
+	BlockNumber blkno;
+	BlockNumber totalBlocks = RelationGetNumberOfBlocks(index);
+	BufferAccessStrategy strategy;
+
+	memset(st, 0, sizeof(GinPageStat));
+
+	if (totalBlocks <= GIN_ROOT_BLKNO)
+		return;
+
+	strategy = GetAccessStrategy(BAS_BULKREAD);
+
+	for (blkno = GIN_ROOT_BLKNO; blkno < totalBlocks; blkno++)
+	{
+		Buffer		buffer;
+		Page		page;
+
+		CHECK_FOR_INTERRUPTS();
+
+		buffer = gevel_read_lock_buffer(index, blkno, strategy);
+		page = BufferGetPage(buffer);
+
+		if (PageIsNew(page))
+		{
+			/* Uninitialized page */
+		}
+		else if (GinPageIsDeleted(page))
+		{
+			st->deletedPages++;
+		}
+		else if (GinPageIsList(page))
+		{
+			st->pendingPages++;
+		}
+		else if (GinPageIsData(page))
+		{
+			st->dataPages++;
+			if (GinPageIsLeaf(page))
+			{
+				uint64 nlist;
+
+				st->dataLeafPages++;
+				st->dataLeafFreeSpace += PageGetExactFreeSpace(page);
+				nlist = ginDataLeafPageCountItems(page);
+				if (nlist > 0)
+					st->dataLeafIptrsCount += nlist;
+				else
+					st->emptyDataPages++;
+			}
+			else
+			{
+				st->dataInnerPages++;
+				st->dataInnerFreeSpace += GinNonLeafDataPageGetFreeSpace(page);
+				st->dataInnerTuplesCount += GinPageGetOpaque(page)->maxoff;
+			}
+		}
+		else
+		{
+			OffsetNumber i,
+						 maxoff = PageGetMaxOffsetNumber(page);
+			bool		 is_leaf = GinPageIsLeaf(page);
+
+			st->entryPages++;
+			if (is_leaf)
+			{
+				st->entryLeafPages++;
+				st->entryLeafFreeSpace += PageGetExactFreeSpace(page);
+			}
+			else
+			{
+				st->entryInnerPages++;
+				st->entryInnerFreeSpace += PageGetExactFreeSpace(page);
+			}
+
+			for (i = FirstOffsetNumber; i <= maxoff; i = OffsetNumberNext(i))
+			{
+				ItemId		iid = PageGetItemId(page, i);
+				IndexTuple	itup;
+				Size		dataOff;
+
+				if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
+					continue;
+
+				itup = (IndexTuple) PageGetItem(page, iid);
+				dataOff = IndexInfoFindDataOffset(itup->t_info);
+
+				if (is_leaf)
+				{
+					st->entryLeafTuplesCount++;
+					if (GinIsPostingTree(itup))
+						st->entryAttrSize += IndexTupleSize(itup) - dataOff;
+					else
+					{
+						int npost = GinGetNPosting(itup);
+
+						if (npost > 0)
+						{
+							st->entryPostingCount += npost;
+							if (GinItupIsCompressed(itup))
+								st->entryPostingSize += SizeOfGinPostingList((GinPostingList *) GinGetPosting(itup));
+							else
+								st->entryPostingSize += npost * sizeof(ItemPointerData);
+						}
+						st->entryAttrSize += GinGetPostingOffset(itup) - dataOff;
+					}
+				}
+				else
+				{
+					st->entryInnerTuplesCount++;
+					st->entryAttrSize += IndexTupleSize(itup) - dataOff;
+				}
+			}
+		}
+
+		UnlockReleaseBuffer(buffer);
+	}
+
+	FreeAccessStrategy(strategy);
+	st->totalPages = totalBlocks - 1;
+}
+
+PG_FUNCTION_INFO_V1(gin_statpage);
+Datum
+gin_statpage(PG_FUNCTION_ARGS)
+{
+	Oid				relOid = gevel_resolve_index_oid(fcinfo);
+	Relation		index = gevel_index_open(relOid, GIN_AM_OID);
+	GinPageStat		st;
+	StringInfoData	out;
+
+	gevel_compute_gin_statpage(index, &st);
+	gevel_index_close(index);
+
+	initStringInfo(&out);
+	appendStringInfo(&out,
+			 "totalPages:            %u\n"
+			 "deletedPages:          %u\n"
+			 "emptyDataPages:        %u\n"
+			 "pendingPages:          %u\n"
+			 "dataPages:             %u\n"
+			 "dataInnerPages:        %u\n"
+			 "dataLeafPages:         %u\n"
+			 "dataInnerFreeSpace:    " UINT64_FORMAT "\n"
+			 "dataLeafFreeSpace:     " UINT64_FORMAT "\n"
+			 "dataInnerTuplesCount:  " UINT64_FORMAT "\n"
+			 "dataLeafIptrsCount:    " UINT64_FORMAT "\n"
+			 "entryPages:            %u\n"
+			 "entryInnerPages:       %u\n"
+			 "entryLeafPages:        %u\n"
+			 "entryInnerFreeSpace:   " UINT64_FORMAT "\n"
+			 "entryLeafFreeSpace:    " UINT64_FORMAT "\n"
+			 "entryInnerTuplesCount: " UINT64_FORMAT "\n"
+			 "entryLeafTuplesCount:  " UINT64_FORMAT "\n"
+			 "entryPostingSize:      " UINT64_FORMAT "\n"
+			 "entryPostingCount:     " UINT64_FORMAT "\n"
+			 "entryAttrSize:         " UINT64_FORMAT "\n",
+			 st.totalPages,
+			 st.deletedPages,
+			 st.emptyDataPages,
+			 st.pendingPages,
+			 st.dataPages,
+			 st.dataInnerPages,
+			 st.dataLeafPages,
+			 st.dataInnerFreeSpace,
+			 st.dataLeafFreeSpace,
+			 st.dataInnerTuplesCount,
+			 st.dataLeafIptrsCount,
+			 st.entryPages,
+			 st.entryInnerPages,
+			 st.entryLeafPages,
+			 st.entryInnerFreeSpace,
+			 st.entryLeafFreeSpace,
+			 st.entryInnerTuplesCount,
+			 st.entryLeafTuplesCount,
+			 st.entryPostingSize,
+			 st.entryPostingCount,
+			 st.entryAttrSize);
+
+	PG_RETURN_TEXT_P(gevel_stringinfo_to_text(&out));
+}
+
+static void
+gevel_emit_gin_statpage_record(ReturnSetInfo *rsinfo,
+							   Relation heapRel pg_attribute_unused(),
+							   Relation index, Oid idxOid)
+{
+	GinPageStat st;
+	Datum		values[22];
+	bool		nulls[22];
+
+	gevel_compute_gin_statpage(index, &st);
+
+	memset(nulls, false, sizeof(nulls));
+	values[0] = ObjectIdGetDatum(idxOid);
+	values[1] = Int64GetDatum((int64) st.totalPages);
+	values[2] = Int64GetDatum((int64) st.deletedPages);
+	values[3] = Int64GetDatum((int64) st.emptyDataPages);
+	values[4] = Int64GetDatum((int64) st.pendingPages);
+	values[5] = Int64GetDatum((int64) st.dataPages);
+	values[6] = Int64GetDatum((int64) st.dataInnerPages);
+	values[7] = Int64GetDatum((int64) st.dataLeafPages);
+	values[8] = Int64GetDatum((int64) st.dataInnerFreeSpace);
+	values[9] = Int64GetDatum((int64) st.dataLeafFreeSpace);
+	values[10] = Int64GetDatum((int64) st.dataInnerTuplesCount);
+	values[11] = Int64GetDatum((int64) st.dataLeafIptrsCount);
+	values[12] = Int64GetDatum((int64) st.entryPages);
+	values[13] = Int64GetDatum((int64) st.entryInnerPages);
+	values[14] = Int64GetDatum((int64) st.entryLeafPages);
+	values[15] = Int64GetDatum((int64) st.entryInnerFreeSpace);
+	values[16] = Int64GetDatum((int64) st.entryLeafFreeSpace);
+	values[17] = Int64GetDatum((int64) st.entryInnerTuplesCount);
+	values[18] = Int64GetDatum((int64) st.entryLeafTuplesCount);
+	values[19] = Int64GetDatum((int64) st.entryPostingSize);
+	values[20] = Int64GetDatum((int64) st.entryPostingCount);
+	values[21] = Int64GetDatum((int64) st.entryAttrSize);
+
+	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+}
+
+PG_FUNCTION_INFO_V1(gin_statpage_record);
+Datum
+gin_statpage_record(PG_FUNCTION_ARGS)
+{
+	return gevel_stat_record_common(fcinfo, GIN_AM_OID, false,
+									gevel_emit_gin_statpage_record);
+}
+
 PG_FUNCTION_INFO_V1(gin_count_estimate);
-Datum gin_count_estimate(PG_FUNCTION_ARGS);
 Datum
 gin_count_estimate(PG_FUNCTION_ARGS)
 {
@@ -1608,7 +1839,7 @@ gin_count_estimate(PG_FUNCTION_ARGS)
 	{
 		char *idxname = pstrdup(RelationGetRelationName(index));
 
-		gin_index_close(index);
+		gevel_index_close(index);
 		table_close(heapRel, AccessShareLock);
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -1617,14 +1848,14 @@ gin_count_estimate(PG_FUNCTION_ARGS)
 
 	if (index->rd_opcintype[0] != TSVECTOROID)
 	{
-		gin_index_close(index);
+		gevel_index_close(index);
 		table_close(heapRel, AccessShareLock);
 		ereport(ERROR,
 				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
 				 errmsg("Column type is not a tsvector")));
 	}
 
-	bitmap = tbm_create(work_mem * 1024L, NULL);
+	bitmap = tbm_create((Size) work_mem * 1024, NULL);
 
 	ScanKeyEntryInitialize(&key, 0, 1, TSearchStrategyNumber, InvalidOid,
 						   index->rd_indcollation[0], F_TS_MATCH_VQ,
@@ -1676,12 +1907,16 @@ gin_count_estimate(PG_FUNCTION_ARGS)
 
 	tbm_free(bitmap);
 
-	index_endscan( scan );
-	gin_index_close(index);
+	index_endscan(scan);
+	gevel_index_close(index);
 	table_close(heapRel, AccessShareLock);
 
 	PG_RETURN_INT64(count);
 }
+
+/* ================================================================
+ * SP-GiST inspection functions
+ * ================================================================ */
 
 typedef struct SpGistPageStat
 {
@@ -1714,23 +1949,25 @@ gevel_compute_spgist_stat(Relation index, SpGistPageStat *st)
 
 	memset(st, 0, sizeof(SpGistPageStat));
 
-	if (totalBlocks <= 1)
+	if (totalBlocks <= SPGIST_ROOT_BLKNO)
 		return;
 
 	strategy = GetAccessStrategy(BAS_BULKREAD);
 
 	for (blkno = SPGIST_ROOT_BLKNO; blkno < totalBlocks; blkno++)
 	{
-		Buffer	buffer;
-		Page	page;
-		int		pageFree;
-		uint64	used;
+		Buffer			buffer;
+		Page			page;
+		SpGistPageOpaque opaque;
+		bool			isLeaf;
+		OffsetNumber	i,
+						max;
+		int				pageFree;
+		uint64			used;
 
 		CHECK_FOR_INTERRUPTS();
 
-		buffer = gevel_read_buffer(index, blkno, strategy);
-		LockBuffer(buffer, BUFFER_LOCK_SHARE);
-
+		buffer = gevel_read_lock_buffer(index, blkno, strategy);
 		page = BufferGetPage(buffer);
 
 		if (PageIsNew(page) || SpGistPageIsDeleted(page))
@@ -1740,60 +1977,52 @@ gevel_compute_spgist_stat(Relation index, SpGistPageStat *st)
 			continue;
 		}
 
-		if (SpGistPageIsLeaf(page))
-		{
-			OffsetNumber i,
-						max = PageGetMaxOffsetNumber(page);
-
-			st->leafPages++;
-			st->nLeafPlaceholder += SpGistPageGetOpaque(page)->nPlaceholder;
-			st->nLeafRedirect += SpGistPageGetOpaque(page)->nRedirection;
-			for (i = FirstOffsetNumber; i <= max; i = OffsetNumberNext(i))
-			{
-				ItemId iid = PageGetItemId(page, i);
-				if (ItemIdIsValid(iid) && ItemIdHasStorage(iid))
-				{
-					SpGistDeadTuple dt = (SpGistDeadTuple) PageGetItem(page, iid);
-					if (dt->tupstate == SPGIST_LIVE)
-						st->leafTuples++;
-				}
-			}
-		}
-		else
-		{
-			OffsetNumber i,
-						max = PageGetMaxOffsetNumber(page);
-
-			st->innerPages++;
-			st->nInnerPlaceholder += SpGistPageGetOpaque(page)->nPlaceholder;
-			st->nInnerRedirect += SpGistPageGetOpaque(page)->nRedirection;
-			for (i = FirstOffsetNumber; i <= max; i = OffsetNumberNext(i))
-			{
-				ItemId iid = PageGetItemId(page, i);
-				if (ItemIdIsValid(iid) && ItemIdHasStorage(iid))
-				{
-					SpGistInnerTuple it = (SpGistInnerTuple) PageGetItem(page, iid);
-					if (it->tupstate == SPGIST_LIVE)
-					{
-						st->innerTuples++;
-						if (it->allTheSame)
-							st->nAllTheSame++;
-					}
-				}
-			}
-		}
-
+		isLeaf = SpGistPageIsLeaf(page);
+		opaque = SpGistPageGetOpaque(page);
+		max = PageGetMaxOffsetNumber(page);
 		pageFree = PageGetExactFreeSpace(page);
 		used = (bufferSize > pageFree) ? (uint64) (bufferSize - pageFree) : 0;
 
 		st->usedSpace += used;
-		if (SpGistPageIsLeaf(page))
-			st->usedLeafSpace += used;
-		else
-			st->usedInnerSpace += used;
-
 		if (pageFree == bufferSize)
 			st->emptyPages++;
+
+		if (isLeaf)
+		{
+			st->leafPages++;
+			st->usedLeafSpace += used;
+			st->nLeafPlaceholder += opaque->nPlaceholder;
+			st->nLeafRedirect += opaque->nRedirection;
+		}
+		else
+		{
+			st->innerPages++;
+			st->usedInnerSpace += used;
+			st->nInnerPlaceholder += opaque->nPlaceholder;
+			st->nInnerRedirect += opaque->nRedirection;
+		}
+
+		for (i = FirstOffsetNumber; i <= max; i = OffsetNumberNext(i))
+		{
+			ItemId			iid = PageGetItemId(page, i);
+			SpGistDeadTuple dt;
+
+			if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
+				continue;
+
+			dt = (SpGistDeadTuple) PageGetItem(page, iid);
+			if (dt->tupstate != SPGIST_LIVE)
+				continue;
+
+			if (isLeaf)
+				st->leafTuples++;
+			else
+			{
+				st->innerTuples++;
+				if (((SpGistInnerTuple) dt)->allTheSame)
+					st->nAllTheSame++;
+			}
+		}
 
 		UnlockReleaseBuffer(buffer);
 	}
@@ -1811,17 +2040,16 @@ gevel_compute_spgist_stat(Relation index, SpGistPageStat *st)
 }
 
 PG_FUNCTION_INFO_V1(spgist_stat);
-Datum spgist_stat(PG_FUNCTION_ARGS);
 Datum
 spgist_stat(PG_FUNCTION_ARGS)
 {
 	Oid				relOid = gevel_resolve_index_oid(fcinfo);
-	Relation		index = spgist_index_open(relOid);
+	Relation		index = gevel_index_open(relOid, SPGIST_AM_OID);
 	SpGistPageStat	st;
 	StringInfoData	out;
 
 	gevel_compute_spgist_stat(index, &st);
-	spgist_index_close(index);
+	gevel_index_close(index);
 
 	initStringInfo(&out);
 	appendStringInfo(&out,
@@ -1855,63 +2083,60 @@ spgist_stat(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(gevel_stringinfo_to_text(&out));
 }
 
+static void
+gevel_emit_spgist_stat_record(ReturnSetInfo *rsinfo,
+							  Relation heapRel pg_attribute_unused(),
+							  Relation index, Oid idxOid)
+{
+	SpGistPageStat	st;
+	Datum			values[18];
+	bool			nulls[18];
+
+	gevel_compute_spgist_stat(index, &st);
+
+	memset(nulls, false, sizeof(nulls));
+	values[0] = ObjectIdGetDatum(idxOid);
+	values[1] = Int64GetDatum((int64) st.totalPages);
+	values[2] = Int64GetDatum((int64) st.deletedPages);
+	values[3] = Int64GetDatum((int64) st.innerPages);
+	values[4] = Int64GetDatum((int64) st.leafPages);
+	values[5] = Int64GetDatum((int64) st.emptyPages);
+	values[6] = Int64GetDatum((int64) st.usedSpace);
+	values[7] = Int64GetDatum((int64) st.usedInnerSpace);
+	values[8] = Int64GetDatum((int64) st.usedLeafSpace);
+	values[9] = Int64GetDatum((int64) st.freeSpace);
+	values[10] = Float8GetDatum(st.fillRatio);
+	values[11] = Int64GetDatum(st.leafTuples);
+	values[12] = Int64GetDatum(st.innerTuples);
+	values[13] = Int64GetDatum(st.nAllTheSame);
+	values[14] = Int64GetDatum(st.nLeafPlaceholder);
+	values[15] = Int64GetDatum(st.nInnerPlaceholder);
+	values[16] = Int64GetDatum(st.nLeafRedirect);
+	values[17] = Int64GetDatum(st.nInnerRedirect);
+
+	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+}
+
 PG_FUNCTION_INFO_V1(spgist_stat_record);
-Datum spgist_stat_record(PG_FUNCTION_ARGS);
 Datum
 spgist_stat_record(PG_FUNCTION_ARGS)
 {
-	Oid				rootOid = gevel_resolve_index_oid(fcinfo);
-	ReturnSetInfo  *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
-	List		   *indexes;
-	ListCell	   *lc;
-
-	InitMaterializedSRF(fcinfo, 0);
-	indexes = gevel_resolve_target_indexes(rootOid, SPGIST_AM_OID, true);
-
-	foreach(lc, indexes)
-	{
-		Oid				idxOid = lfirst_oid(lc);
-		Relation		index = checkOpenedRelation(index_open(idxOid, NoLock), SPGIST_AM_OID);
-		SpGistPageStat	st;
-		Datum			values[18];
-		bool			nulls[18];
-
-		gevel_compute_spgist_stat(index, &st);
-		spgist_index_close(index);
-
-		memset(nulls, false, sizeof(nulls));
-		values[0] = ObjectIdGetDatum(idxOid);
-		values[1] = Int64GetDatum((int64) st.totalPages);
-		values[2] = Int64GetDatum((int64) st.deletedPages);
-		values[3] = Int64GetDatum((int64) st.innerPages);
-		values[4] = Int64GetDatum((int64) st.leafPages);
-		values[5] = Int64GetDatum((int64) st.emptyPages);
-		values[6] = Int64GetDatum((int64) st.usedSpace);
-		values[7] = Int64GetDatum((int64) st.usedInnerSpace);
-		values[8] = Int64GetDatum((int64) st.usedLeafSpace);
-		values[9] = Int64GetDatum((int64) st.freeSpace);
-		values[10] = Float8GetDatum(st.fillRatio);
-		values[11] = Int64GetDatum(st.leafTuples);
-		values[12] = Int64GetDatum(st.innerTuples);
-		values[13] = Int64GetDatum(st.nAllTheSame);
-		values[14] = Int64GetDatum(st.nLeafPlaceholder);
-		values[15] = Int64GetDatum(st.nInnerPlaceholder);
-		values[16] = Int64GetDatum(st.nLeafRedirect);
-		values[17] = Int64GetDatum(st.nInnerRedirect);
-
-		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
-	}
-
-	list_free(indexes);
-	return (Datum) 0;
+	return gevel_stat_record_common(fcinfo, SPGIST_AM_OID, false,
+									gevel_emit_spgist_stat_record);
 }
 
 typedef struct SpGistStackElem
 {
-	ItemPointerData			iptr;
-	int						level;
-	struct SpGistStackElem *next;
+	ItemPointerData iptr;
+	int				level;
 } SpGistStackElem;
+
+typedef struct SpGistStack
+{
+	SpGistStackElem *elems;
+	int				 len;
+	int				 cap;
+} SpGistStack;
 
 static Oid
 resolve_spgist_type(Relation index, SpGistTypeDesc *typedesc)
@@ -1919,41 +2144,22 @@ resolve_spgist_type(Relation index, SpGistTypeDesc *typedesc)
 	if (typedesc->type != VOIDOID && OidIsValid(typedesc->type) &&
 		get_typtype(typedesc->type) == TYPTYPE_PSEUDO)
 	{
-		Oid concreteType = INDEX_GET_ATTR(index, 0)->atttypid;
+		Oid resolved = gevel_resolve_index_col_type(index, 0, typedesc->type, NULL);
 
-		if (typedesc->type == ANYELEMENTOID ||
-			typedesc->type == ANYNONARRAYOID ||
-			typedesc->type == ANYCOMPATIBLEOID ||
-			typedesc->type == ANYCOMPATIBLENONARRAYOID)
+		if (resolved != typedesc->type)
 		{
-			Oid elemType = get_element_type(concreteType);
-
-			if (OidIsValid(elemType))
-				concreteType = elemType;
+			typedesc->type = resolved;
+			get_typlenbyval(resolved, &typedesc->attlen, &typedesc->attbyval);
 		}
-
-		typedesc->type = concreteType;
-		get_typlenbyval(concreteType, &typedesc->attlen, &typedesc->attbyval);
 	}
 	return typedesc->type;
 }
 
-static Datum
-safe_spgist_datum(Datum val, SpGistTypeDesc *typedesc)
-{
-	if (typedesc->attbyval)
-		return val;
-	if (typedesc->attlen == -1)
-		return PointerGetDatum(PG_DETOAST_DATUM_COPY(val));
-	return datumCopy(val, typedesc->attbyval, typedesc->attlen);
-}
-
 static inline void
-spgist_stack_push(SpGistStackElem **head, Relation index,
+spgist_stack_push(SpGistStack *s, Relation index,
 				  BlockNumber *totalBlocks, ItemPointer ip, int level)
 {
-	BlockNumber		blkno;
-	SpGistStackElem *e;
+	BlockNumber blkno;
 
 	if (!ItemPointerIsValid(ip))
 		return;
@@ -1962,21 +2168,24 @@ spgist_stack_push(SpGistStackElem **head, Relation index,
 	if (!gevel_blkno_in_range(index, blkno, totalBlocks))
 		return;
 
-	e = (SpGistStackElem *) palloc(sizeof(SpGistStackElem));
-	e->iptr = *ip;
-	e->level = level;
-	e->next = *head;
-	*head = e;
+	if (s->len == s->cap)
+	{
+		s->cap *= 2;
+		s->elems = (SpGistStackElem *) repalloc(s->elems,
+												sizeof(SpGistStackElem) * s->cap);
+	}
+	s->elems[s->len].iptr = *ip;
+	s->elems[s->len].level = level;
+	s->len++;
 }
 
 PG_FUNCTION_INFO_V1(spgist_print);
-Datum spgist_print(PG_FUNCTION_ARGS);
 Datum
 spgist_print(PG_FUNCTION_ARGS)
 {
 	ReturnSetInfo  *rsinfo = gevel_get_materialized_rsinfo(fcinfo);
 	Oid				relOid = gevel_resolve_index_oid(fcinfo);
-	Relation		index = spgist_index_open(relOid);
+	Relation		index = gevel_index_open(relOid, SPGIST_AM_OID);
 	SpGistState		state;
 	int				idx_natts;
 	int				natts;
@@ -1988,7 +2197,7 @@ spgist_print(PG_FUNCTION_ARGS)
 	BufferAccessStrategy strategy;
 	BlockNumber		totalBlocks;
 	gevel_visited_hash *visited;
-	SpGistStackElem *stack = NULL;
+	SpGistStack		stack;
 	Datum		   *dvalues;
 	bool		   *nulls;
 	Datum		   *leafDatums = NULL;
@@ -2021,19 +2230,19 @@ spgist_print(PG_FUNCTION_ARGS)
 					   (leafType == VOIDOID) ? INT4OID : leafType, -1, 0);
 	for (k = 1; k < idx_natts; k++)
 	{
-		Form_pg_attribute att = TupleDescAttr(index->rd_att, k);
+		Form_pg_attribute att = INDEX_GET_ATTR(index, k);
 
 		TupleDescInitEntry(tupdesc, 8 + k, NameStr(att->attname),
 						   att->atttypid, att->atttypmod, att->attndims);
 	}
 	MemoryContextSwitchTo(oldcontext);
 
-	tupstore = gevel_init_materialized_srf(fcinfo, tupdesc);
+	tupstore = gevel_init_materialized_srf(rsinfo, tupdesc);
 
 	totalBlocks = RelationGetNumberOfBlocks(index);
 	if (totalBlocks <= SPGIST_ROOT_BLKNO)
 	{
-		spgist_index_close(index);
+		gevel_index_close(index);
 		return (Datum) 0;
 	}
 
@@ -2042,8 +2251,11 @@ spgist_print(PG_FUNCTION_ARGS)
 	tmpctx = AllocSetContextCreate(CurrentMemoryContext,
 								   "spgist_print_per_tuple",
 								   ALLOCSET_DEFAULT_SIZES);
+	stack.len = 0;
+	stack.cap = 64;
+	stack.elems = (SpGistStackElem *) palloc(sizeof(SpGistStackElem) * stack.cap);
 	dvalues = (Datum *) palloc0(natts * sizeof(Datum));
-	nulls = (bool *) palloc0(natts * sizeof(bool));
+	nulls = (bool *) palloc(natts * sizeof(bool));
 	if (idx_natts > 1)
 	{
 		leafDatums = (Datum *) palloc(idx_natts * sizeof(Datum));
@@ -2058,11 +2270,11 @@ spgist_print(PG_FUNCTION_ARGS)
 	ItemPointerSet(&ipd, SPGIST_ROOT_BLKNO, FirstOffsetNumber);
 	spgist_stack_push(&stack, index, &totalBlocks, &ipd, 1);
 
-	while (stack != NULL)
+	while (stack.len > 0)
 	{
-		SpGistStackElem *e = stack;
-		ItemPointerData cur_iptr = e->iptr;
-		int				level = e->level;
+		SpGistStackElem cur = stack.elems[--stack.len];
+		ItemPointerData cur_iptr = cur.iptr;
+		int				level = cur.level;
 		BlockNumber		blkno = ItemPointerGetBlockNumber(&cur_iptr);
 		OffsetNumber	offset = ItemPointerGetOffsetNumber(&cur_iptr);
 		Buffer			buffer;
@@ -2070,16 +2282,9 @@ spgist_print(PG_FUNCTION_ARGS)
 		Page			p;
 		OffsetNumber	maxoff;
 
-		stack = e->next;
-		pfree(e);
-
 		CHECK_FOR_INTERRUPTS();
 
-		if (!gevel_blkno_in_range(index, blkno, &totalBlocks))
-			continue;
-
-		buffer = gevel_read_buffer(index, blkno, strategy);
-		LockBuffer(buffer, BUFFER_LOCK_SHARE);
+		buffer = gevel_read_lock_buffer(index, blkno, strategy);
 		page = BufferGetPage(buffer);
 
 		if (PageIsNew(page) || SpGistPageIsDeleted(page) ||
@@ -2129,73 +2334,55 @@ spgist_print(PG_FUNCTION_ARGS)
 						SpGistLeafTuple leafTuple = (SpGistLeafTuple) dt;
 						ItemPointerData tup_tid;
 						MemoryContext	tupctx;
+						bool			storesNulls = SpGistPageStoresNulls(p);
 
 						MemoryContextReset(tmpctx);
 						tupctx = MemoryContextSwitchTo(tmpctx);
 
+						memset(nulls, true, natts * sizeof(bool));
 						ItemPointerSet(&tup_tid, blkno, cur_off);
 						dvalues[0] = PointerGetDatum(&tup_tid);
 						nulls[0] = false;
-						nulls[1] = true;
-						nulls[2] = true;
 						dvalues[3] = Int32GetDatum(level);
 						nulls[3] = false;
-						nulls[4] = true;
-						nulls[5] = true;
-						nulls[6] = true;
 
 						if (idx_natts > 1)
 						{
 							spgDeformLeafTuple(leafTuple, state.leafTupDesc,
 											   leafDatums, leafNulls,
-											   SpGistPageStoresNulls(p));
-							if (SpGistPageStoresNulls(p) ||
-								state.attLeafType.type == VOIDOID ||
-								leafNulls[0])
+											   storesNulls);
+							if (!storesNulls && state.attLeafType.type != VOIDOID &&
+								!leafNulls[0])
 							{
-								dvalues[7] = (Datum) 0;
-								nulls[7] = true;
-							}
-							else
-							{
-								dvalues[7] = safe_spgist_datum(leafDatums[0],
-															   &state.attLeafType);
+								dvalues[7] = gevel_copy_datum(leafDatums[0],
+															  state.attLeafType.attbyval,
+															  state.attLeafType.attlen);
 								nulls[7] = false;
 							}
 
 							for (k = 1; k < idx_natts; k++)
 							{
-								if (leafNulls[k])
+								if (!leafNulls[k])
 								{
-									dvalues[7 + k] = (Datum) 0;
-									nulls[7 + k] = true;
-								}
-								else
-								{
-									Form_pg_attribute att = TupleDescAttr(index->rd_att, k);
+									Form_pg_attribute att = INDEX_GET_ATTR(index, k);
 
-									dvalues[7 + k] = safe_index_datum(leafDatums[k], att);
+									dvalues[7 + k] = gevel_copy_datum(leafDatums[k],
+																	  att->attbyval,
+																	  att->attlen);
 									nulls[7 + k] = false;
 								}
 							}
 						}
-						else
+						else if (!storesNulls && state.attLeafType.type != VOIDOID)
 						{
-							if (SpGistPageStoresNulls(p) || state.attLeafType.type == VOIDOID)
-							{
-								dvalues[7] = (Datum) 0;
-								nulls[7] = true;
-							}
-							else
-							{
-								dvalues[7] = safe_spgist_datum(SGLTDATUM(leafTuple, &state),
-															   &state.attLeafType);
-								nulls[7] = false;
-							}
+							dvalues[7] = gevel_copy_datum(SGLTDATUM(leafTuple, &state),
+														  state.attLeafType.attbyval,
+														  state.attLeafType.attlen);
+							nulls[7] = false;
 						}
 
 						MemoryContextSwitchTo(tupctx);
-						tuplestore_putvalues(tupstore, rsinfo->setDesc, dvalues, nulls);
+						tuplestore_putvalues(tupstore, tupdesc, dvalues, nulls);
 
 						if (!is_root_leaf)
 							next_off = SGLT_GET_NEXTOFFSET(leafTuple);
@@ -2233,7 +2420,7 @@ spgist_print(PG_FUNCTION_ARGS)
 				continue;
 
 			innerTuple = (SpGistInnerTuple) dt;
-			children = (innerTuple->nNodes > 64)
+			children = (innerTuple->nNodes > (int) lengthof(children_buf))
 						   ? (ItemPointerData *) palloc(sizeof(ItemPointerData) * innerTuple->nNodes)
 						   : children_buf;
 
@@ -2249,6 +2436,7 @@ spgist_print(PG_FUNCTION_ARGS)
 				MemoryContextReset(tmpctx);
 				tupctx = MemoryContextSwitchTo(tmpctx);
 
+				memset(nulls, true, natts * sizeof(bool));
 				tup_tid = cur_iptr;
 				ptr_tid = node->t_tid;
 
@@ -2265,14 +2453,10 @@ spgist_print(PG_FUNCTION_ARGS)
 
 				if (innerTuple->prefixSize > 0)
 				{
-					dvalues[5] = safe_spgist_datum(SGITDATUM(innerTuple, &state),
-												   &state.attPrefixType);
+					dvalues[5] = gevel_copy_datum(SGITDATUM(innerTuple, &state),
+												  state.attPrefixType.attbyval,
+												  state.attPrefixType.attlen);
 					nulls[5] = false;
-				}
-				else
-				{
-					dvalues[5] = (Datum) 0;
-					nulls[5] = true;
 				}
 
 				if (!innerTuple->allTheSame &&
@@ -2280,24 +2464,14 @@ spgist_print(PG_FUNCTION_ARGS)
 					state.attLabelType.type != VOIDOID &&
 					!IndexTupleHasNulls(node))
 				{
-					dvalues[6] = safe_spgist_datum(SGNTDATUM(node, &state),
-												   &state.attLabelType);
+					dvalues[6] = gevel_copy_datum(SGNTDATUM(node, &state),
+												  state.attLabelType.attbyval,
+												  state.attLabelType.attlen);
 					nulls[6] = false;
-				}
-				else
-				{
-					dvalues[6] = (Datum) 0;
-					nulls[6] = true;
-				}
-
-				for (k = 7; k < natts; k++)
-				{
-					dvalues[k] = (Datum) 0;
-					nulls[k] = true;
 				}
 
 				MemoryContextSwitchTo(tupctx);
-				tuplestore_putvalues(tupstore, rsinfo->setDesc, dvalues, nulls);
+				tuplestore_putvalues(tupstore, tupdesc, dvalues, nulls);
 
 				children[nchildren++] = node->t_tid;
 			}
@@ -2315,594 +2489,28 @@ spgist_print(PG_FUNCTION_ARGS)
 		pfree(leafDatums);
 		pfree(leafNulls);
 	}
+	pfree(stack.elems);
 	pfree(dvalues);
 	pfree(nulls);
 	MemoryContextDelete(tmpctx);
 	gevel_visited_free(visited);
 	FreeAccessStrategy(strategy);
-	spgist_index_close(index);
+	gevel_index_close(index);
 	return (Datum) 0;
 }
 
-typedef struct GinPageStat
+/* ================================================================
+ * B-Tree inspection functions
+ * ================================================================ */
+
+static BlockNumber
+gevel_btree_get_root_blkno(Relation index, BlockNumber *totalBlocks)
 {
-	uint32	totalPages;
-	uint32	deletedPages;
-	uint32	emptyDataPages;
-	uint32	pendingPages;
-	uint32	entryPages;
-	uint32	dataPages;
-	uint32	dataInnerPages;
-	uint32	dataLeafPages;
-	uint32	entryInnerPages;
-	uint32	entryLeafPages;
-	uint64	dataInnerFreeSpace;
-	uint64	dataLeafFreeSpace;
-	uint64	dataInnerTuplesCount;
-	uint64	dataLeafIptrsCount;
-	uint64	entryInnerFreeSpace;
-	uint64	entryLeafFreeSpace;
-	uint64	entryInnerTuplesCount;
-	uint64	entryLeafTuplesCount;
-	uint64	entryPostingSize;
-	uint64	entryPostingCount;
-	uint64	entryAttrSize;
-} GinPageStat;
-
-static void
-gevel_compute_gin_statpage(Relation index, GinPageStat *st)
-{
-	BlockNumber blkno;
-	BlockNumber totalBlocks = RelationGetNumberOfBlocks(index);
-	BufferAccessStrategy strategy;
-
-	memset(st, 0, sizeof(GinPageStat));
-
-	if (totalBlocks <= GIN_ROOT_BLKNO)
-		return;
-
-	strategy = GetAccessStrategy(BAS_BULKREAD);
-
-	for (blkno = GIN_ROOT_BLKNO; blkno < totalBlocks; blkno++)
-	{
-		Buffer		buffer;
-		Page		page;
-
-		CHECK_FOR_INTERRUPTS();
-
-		buffer = gevel_read_buffer(index, blkno, strategy);
-		LockBuffer(buffer, BUFFER_LOCK_SHARE);
-
-		page = BufferGetPage(buffer);
-
-		if (PageIsNew(page))
-		{
-			/* Uninitialized page */
-		}
-		else if (GinPageIsDeleted(page))
-		{
-			st->deletedPages++;
-		}
-		else if (GinPageIsList(page))
-		{
-			st->pendingPages++;
-		}
-		else if (GinPageIsData(page))
-		{
-			st->dataPages++;
-			if (GinPageIsLeaf(page))
-			{
-				uint64 nlist;
-
-				st->dataLeafPages++;
-				st->dataLeafFreeSpace += PageGetExactFreeSpace(page);
-				nlist = ginDataLeafPageCountItems(page);
-				if (nlist > 0)
-					st->dataLeafIptrsCount += nlist;
-				else
-					st->emptyDataPages++;
-			}
-			else
-			{
-				st->dataInnerPages++;
-				st->dataInnerFreeSpace += PageGetExactFreeSpace(page);
-				st->dataInnerTuplesCount += GinPageGetOpaque(page)->maxoff;
-			}
-		}
-		else
-		{
-			IndexTuple itup;
-			OffsetNumber i, maxoff;
-			bool		is_leaf = GinPageIsLeaf(page);
-
-			maxoff = PageGetMaxOffsetNumber(page);
-
-			st->entryPages++;
-			if (is_leaf)
-			{
-				st->entryLeafPages++;
-				st->entryLeafFreeSpace += PageGetExactFreeSpace(page);
-			}
-			else
-			{
-				st->entryInnerPages++;
-				st->entryInnerFreeSpace += PageGetExactFreeSpace(page);
-			}
-
-			for (i = FirstOffsetNumber; i <= maxoff; i = OffsetNumberNext(i))
-			{
-				ItemId iid = PageGetItemId(page, i);
-
-				if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
-					continue;
-
-				itup = (IndexTuple) PageGetItem(page, iid);
-
-				if (is_leaf)
-				{
-					st->entryLeafTuplesCount++;
-					if (GinIsPostingTree(itup))
-					{
-						st->entryAttrSize += IndexTupleSize(itup) - IndexInfoFindDataOffset((itup)->t_info);
-					}
-					else if (GinItupIsCompressed(itup))
-					{
-						if (GinGetNPosting(itup) > 0)
-						{
-							GinPostingList *list = (GinPostingList *)GinGetPosting(itup);
-							st->entryPostingCount += GinGetNPosting(itup);
-							st->entryPostingSize += SizeOfGinPostingList(list);
-						}
-						st->entryAttrSize += GinGetPostingOffset(itup) - IndexInfoFindDataOffset((itup)->t_info);
-					}
-					else
-					{
-						st->entryPostingCount += GinGetNPosting(itup);
-						st->entryPostingSize += GinGetNPosting(itup) * sizeof(ItemPointerData);
-						st->entryAttrSize += GinGetPostingOffset(itup) - IndexInfoFindDataOffset((itup)->t_info);
-					}
-				}
-				else
-				{
-					st->entryInnerTuplesCount++;
-					st->entryAttrSize += IndexTupleSize(itup) - IndexInfoFindDataOffset((itup)->t_info);
-				}
-			}
-		}
-
-		UnlockReleaseBuffer(buffer);
-	}
-
-	FreeAccessStrategy(strategy);
-	st->totalPages = totalBlocks - 1;
-}
-
-PG_FUNCTION_INFO_V1(gin_statpage);
-Datum gin_statpage(PG_FUNCTION_ARGS);
-Datum
-gin_statpage(PG_FUNCTION_ARGS)
-{
-	Oid			relOid = gevel_resolve_index_oid(fcinfo);
-	Relation	index = gin_index_open(relOid);
-	GinPageStat st;
-	StringInfoData out;
-
-	gevel_compute_gin_statpage(index, &st);
-	gin_index_close(index);
-
-	initStringInfo(&out);
-	appendStringInfo(&out,
-			 "totalPages:            %u\n"
-			 "deletedPages:          %u\n"
-			 "emptyDataPages:        %u\n"
-			 "pendingPages:          %u\n"
-			 "dataPages:             %u\n"
-			 "dataInnerPages:        %u\n"
-			 "dataLeafPages:         %u\n"
-			 "dataInnerFreeSpace:    " UINT64_FORMAT "\n"
-			 "dataLeafFreeSpace:     " UINT64_FORMAT "\n"
-			 "dataInnerTuplesCount:  " UINT64_FORMAT "\n"
-			 "dataLeafIptrsCount:    " UINT64_FORMAT "\n"
-			 "entryPages:            %u\n"
-			 "entryInnerPages:       %u\n"
-			 "entryLeafPages:        %u\n"
-			 "entryInnerFreeSpace:   " UINT64_FORMAT "\n"
-			 "entryLeafFreeSpace:    " UINT64_FORMAT "\n"
-			 "entryInnerTuplesCount: " UINT64_FORMAT "\n"
-			 "entryLeafTuplesCount:  " UINT64_FORMAT "\n"
-			 "entryPostingSize:      " UINT64_FORMAT "\n"
-			 "entryPostingCount:     " UINT64_FORMAT "\n"
-			 "entryAttrSize:         " UINT64_FORMAT "\n",
-			 st.totalPages,
-			 st.deletedPages,
-			 st.emptyDataPages,
-			 st.pendingPages,
-			 st.dataPages,
-			 st.dataInnerPages,
-			 st.dataLeafPages,
-			 st.dataInnerFreeSpace,
-			 st.dataLeafFreeSpace,
-			 st.dataInnerTuplesCount,
-			 st.dataLeafIptrsCount,
-			 st.entryPages,
-			 st.entryInnerPages,
-			 st.entryLeafPages,
-			 st.entryInnerFreeSpace,
-			 st.entryLeafFreeSpace,
-			 st.entryInnerTuplesCount,
-			 st.entryLeafTuplesCount,
-			 st.entryPostingSize,
-			 st.entryPostingCount,
-			 st.entryAttrSize
-			 );
-
-	PG_RETURN_TEXT_P(gevel_stringinfo_to_text(&out));
-}
-
-PG_FUNCTION_INFO_V1(gin_statpage_record);
-Datum gin_statpage_record(PG_FUNCTION_ARGS);
-Datum
-gin_statpage_record(PG_FUNCTION_ARGS)
-{
-	Oid				rootOid = gevel_resolve_index_oid(fcinfo);
-	ReturnSetInfo  *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
-	List		   *indexes;
-	ListCell	   *lc;
-
-	InitMaterializedSRF(fcinfo, 0);
-	indexes = gevel_resolve_target_indexes(rootOid, GIN_AM_OID, true);
-
-	foreach(lc, indexes)
-	{
-		Oid			idxOid = lfirst_oid(lc);
-		Relation	index = checkOpenedRelation(index_open(idxOid, NoLock), GIN_AM_OID);
-		GinPageStat st;
-		Datum		values[22];
-		bool		nulls[22];
-
-		gevel_compute_gin_statpage(index, &st);
-		gin_index_close(index);
-
-		memset(nulls, false, sizeof(nulls));
-		values[0] = ObjectIdGetDatum(idxOid);
-		values[1] = Int64GetDatum((int64) st.totalPages);
-		values[2] = Int64GetDatum((int64) st.deletedPages);
-		values[3] = Int64GetDatum((int64) st.emptyDataPages);
-		values[4] = Int64GetDatum((int64) st.pendingPages);
-		values[5] = Int64GetDatum((int64) st.dataPages);
-		values[6] = Int64GetDatum((int64) st.dataInnerPages);
-		values[7] = Int64GetDatum((int64) st.dataLeafPages);
-		values[8] = Int64GetDatum((int64) st.dataInnerFreeSpace);
-		values[9] = Int64GetDatum((int64) st.dataLeafFreeSpace);
-		values[10] = Int64GetDatum((int64) st.dataInnerTuplesCount);
-		values[11] = Int64GetDatum((int64) st.dataLeafIptrsCount);
-		values[12] = Int64GetDatum((int64) st.entryPages);
-		values[13] = Int64GetDatum((int64) st.entryInnerPages);
-		values[14] = Int64GetDatum((int64) st.entryLeafPages);
-		values[15] = Int64GetDatum((int64) st.entryInnerFreeSpace);
-		values[16] = Int64GetDatum((int64) st.entryLeafFreeSpace);
-		values[17] = Int64GetDatum((int64) st.entryInnerTuplesCount);
-		values[18] = Int64GetDatum((int64) st.entryLeafTuplesCount);
-		values[19] = Int64GetDatum((int64) st.entryPostingSize);
-		values[20] = Int64GetDatum((int64) st.entryPostingCount);
-		values[21] = Int64GetDatum((int64) st.entryAttrSize);
-
-		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
-	}
-
-	list_free(indexes);
-	return (Datum) 0;
-}
-
-typedef enum {stat, print} TreeCond;
-typedef struct
-{
-	IdxInfo idxInfo;
-	IdxStat idxStat;
-} BtreeIdxInfo;
-
-/*
- * Depth-first search for btree
- * using for statistic data collection
- * and printing index values by level
- */
-static void
-btree_deep_search(Relation rel, int level, BlockNumber blk,
-				  BtreeIdxInfo *btreeIdxInfo, TreeCond cond,
-				  gevel_visited_hash *visited)
-{
-	Page			page;
-	IndexTuple		itup;
-	ItemId			iid;
-	OffsetNumber	i,
-					maxoff;
-	BTPageOpaque	opaque;
-	Buffer			buffer;
-	bool			isLeaf;
-	bool			incompleteSplit;
-	BlockNumber		nextBlk;
-
-	CHECK_FOR_INTERRUPTS();
-	check_stack_depth();
-
-	if (blk == P_NONE || !gevel_blkno_in_range(rel, blk, &btreeIdxInfo->idxInfo.totalBlocks))
-		return;
-
-	if (gevel_visited_mark(visited, blk))
-		return;
-
-	buffer = gevel_bt_getbuf(rel, blk, btreeIdxInfo->idxInfo.strategy);
-	page = (Page) BufferGetPage(buffer);
-	opaque = (BTPageOpaque) PageGetSpecialPointer(page);
-
-	if (P_IGNORE(opaque))
-	{
-		_bt_relbuf(rel, buffer);
-		return;
-	}
-
-	maxoff = PageGetMaxOffsetNumber(page);
-	isLeaf = P_ISLEAF(opaque);
-	incompleteSplit = P_INCOMPLETE_SPLIT(opaque) && !P_RIGHTMOST(opaque);
-	nextBlk = opaque->btpo_next;
-
-	switch (cond)
-	{
-		case stat:
-		{
-			int		exactFree = (int) PageGetExactFreeSpace(page);
-			int		used = ((int) BTREE_USABLE_PAGESIZE > exactFree) ? ((int) BTREE_USABLE_PAGESIZE - exactFree) : 0;
-
-			btreeIdxInfo->idxStat.numpages++;
-			btreeIdxInfo->idxStat.tuplesize += used;
-			btreeIdxInfo->idxStat.totalsize += BLCKSZ;
-
-			if (level > btreeIdxInfo->idxStat.level)
-				btreeIdxInfo->idxStat.level = level;
-
-			if (isLeaf)
-			{
-				btreeIdxInfo->idxStat.numleafpages++;
-				btreeIdxInfo->idxStat.leaftuplesize += used;
-			}
-
-			for (i = P_FIRSTDATAKEY(opaque); i <= maxoff; i = OffsetNumberNext(i))
-			{
-				iid = PageGetItemId(page, i);
-				if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
-					continue;
-				if (isLeaf)
-				{
-					int npost;
-
-					itup = (IndexTuple) PageGetItem(page, iid);
-					npost = BTreeTupleIsPosting(itup) ? BTreeTupleGetNPosting(itup) : 1;
-					btreeIdxInfo->idxStat.numleaftuple += npost;
-					btreeIdxInfo->idxStat.numtuple += npost;
-					if (ItemIdIsDead(iid))
-						btreeIdxInfo->idxStat.numinvalidtuple += npost;
-				}
-				else
-				{
-					btreeIdxInfo->idxStat.numtuple++;
-					if (ItemIdIsDead(iid))
-						btreeIdxInfo->idxStat.numinvalidtuple++;
-				}
-			}
-			break;
-		}
-		case print:
-		{
-			int		numTuples = 0;
-
-			for (i = P_FIRSTDATAKEY(opaque); i <= maxoff; i = OffsetNumberNext(i))
-			{
-				iid = PageGetItemId(page, i);
-				if (ItemIdIsValid(iid) && ItemIdHasStorage(iid))
-					numTuples++;
-			}
-
-			appendStringInfoSpaces(&btreeIdxInfo->idxInfo.out, level * 4);
-			appendStringInfo(&btreeIdxInfo->idxInfo.out, "lvl: %d, blk: %u, numTuples: %d\n",
-							 level,
-							 blk,
-							 numTuples);
-			break;
-		}
-	}
-
-	if (!isLeaf && (level < btreeIdxInfo->idxInfo.maxlevel || btreeIdxInfo->idxInfo.maxlevel < 0))
-	{
-		BlockNumber *children = NULL;
-		int			nchildren = 0;
-		int			c;
-
-		if (maxoff >= P_FIRSTDATAKEY(opaque))
-			children = (BlockNumber *) palloc(sizeof(BlockNumber) * maxoff);
-
-		for (i = P_FIRSTDATAKEY(opaque); i <= maxoff; i = OffsetNumberNext(i))
-		{
-			iid = PageGetItemId(page, i);
-			if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
-				continue;
-
-			itup = (IndexTuple) PageGetItem(page, iid);
-			children[nchildren++] = BTreeTupleGetDownLink(itup);
-		}
-		_bt_relbuf(rel, buffer);
-
-		for (c = 0; c < nchildren; c++)
-			btree_deep_search(rel, level + 1, children[c], btreeIdxInfo, cond, visited);
-
-		if (children != NULL)
-			pfree(children);
-	}
-	else
-	{
-		_bt_relbuf(rel, buffer);
-	}
-
-	if (incompleteSplit && gevel_blkno_in_range(rel, nextBlk, &btreeIdxInfo->idxInfo.totalBlocks))
-		btree_deep_search(rel, level, nextBlk, btreeIdxInfo, cond, visited);
-}
-
-static void
-gevel_btree_traverse(Relation index, BtreeIdxInfo *btreeIdxInfo, TreeCond cond)
-{
-	BlockNumber totalBlocks = RelationGetNumberOfBlocks(index);
-
-	btreeIdxInfo->idxInfo.totalBlocks = totalBlocks;
-	if (totalBlocks > 0)
-	{
-		Buffer		rootbuf = _bt_gettrueroot(index);
-		BlockNumber rootBlk = P_NONE;
-
-		if (BufferIsValid(rootbuf))
-		{
-			rootBlk = BufferGetBlockNumber(rootbuf);
-			UnlockReleaseBuffer(rootbuf);
-		}
-
-		if (rootBlk != P_NONE &&
-			gevel_blkno_in_range(index, rootBlk, &btreeIdxInfo->idxInfo.totalBlocks))
-		{
-			gevel_visited_hash *visited = gevel_visited_init(Min(totalBlocks, 1024));
-
-			btreeIdxInfo->idxInfo.strategy = GetAccessStrategy(BAS_BULKREAD);
-			btree_deep_search(index, 0, rootBlk, btreeIdxInfo, cond, visited);
-			FreeAccessStrategy(btreeIdxInfo->idxInfo.strategy);
-			gevel_visited_free(visited);
-		}
-	}
-}
-
-static void
-gevel_compute_btree_stat(Relation index, BtreeIdxInfo *btreeIdxInfo)
-{
-	memset(btreeIdxInfo, 0, sizeof(BtreeIdxInfo));
-	btreeIdxInfo->idxInfo.maxlevel = -1;
-	gevel_btree_traverse(index, btreeIdxInfo, stat);
-}
-
-/*
- * Print some statistic about btree index
- * This function shows information for live pages only
- * and do not shows information about deleting pages
- *
- * SELECT btree_stat(INDEXNAME);
- */
-PG_FUNCTION_INFO_V1(btree_stat);
-Datum btree_stat(PG_FUNCTION_ARGS);
-Datum
-btree_stat(PG_FUNCTION_ARGS)
-{
-	Oid				relOid = gevel_resolve_index_oid(fcinfo);
-	Relation		index = btree_index_open(relOid);
-	BtreeIdxInfo	btreeIdxInfo;
-
-	gevel_compute_btree_stat(index, &btreeIdxInfo);
-	btree_index_close(index);
-
-	PG_RETURN_TEXT_P(gevel_format_idx_stat(&btreeIdxInfo.idxStat));
-}
-
-PG_FUNCTION_INFO_V1(btree_stat_record);
-Datum btree_stat_record(PG_FUNCTION_ARGS);
-Datum
-btree_stat_record(PG_FUNCTION_ARGS)
-{
-	Oid				rootOid = gevel_resolve_index_oid(fcinfo);
-	ReturnSetInfo  *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
-	List		   *indexes;
-	ListCell	   *lc;
-
-	InitMaterializedSRF(fcinfo, 0);
-	indexes = gevel_resolve_target_indexes(rootOid, BTREE_AM_OID, true);
-
-	foreach(lc, indexes)
-	{
-		Oid				idxOid = lfirst_oid(lc);
-		Relation		index = checkOpenedRelation(index_open(idxOid, NoLock), BTREE_AM_OID);
-		BtreeIdxInfo	btreeIdxInfo;
-
-		gevel_compute_btree_stat(index, &btreeIdxInfo);
-		btree_index_close(index);
-		gevel_put_idx_stat_record(rsinfo, idxOid, &btreeIdxInfo.idxStat);
-	}
-
-	list_free(indexes);
-	return (Datum) 0;
-}
-
-/*
- * Show index elements for btree from root to MAXLEVEL
- * SELECT btree_tree(INDEXNAME[, MAXLEVEL]);
- */
-PG_FUNCTION_INFO_V1(btree_tree);
-Datum btree_tree(PG_FUNCTION_ARGS);
-Datum
-btree_tree(PG_FUNCTION_ARGS)
-{
-	Oid				relOid = gevel_resolve_index_oid(fcinfo);
-	Relation		index = btree_index_open(relOid);
-	BtreeIdxInfo	btreeIdxInfo;
-
-	/*
-	 * If MAXLEVEL is not used in SELECT btree_tree(INDEXNAME),
-	 * info.maxlevel is set to -1.
-	 * If MAXLEVEL is used in btree_tree call, set info.maxlevel = MAXLEVEL.
-	 */
-	memset(&btreeIdxInfo.idxStat, 0, sizeof(IdxStat));
-	btreeIdxInfo.idxInfo.maxlevel = (PG_NARGS() > 1) ? PG_GETARG_INT32(1) : -1;
-	initStringInfo(&btreeIdxInfo.idxInfo.out);
-
-	gevel_btree_traverse(index, &btreeIdxInfo, print);
-	btree_index_close(index);
-
-	PG_RETURN_TEXT_P(gevel_stringinfo_to_text(&btreeIdxInfo.idxInfo.out));
-}
-
-/*
- * Print objects stored in btree tuples
- * works only if objects in index have textual representation
- * select * from btree_print(INDEXNAME)
- *		as t(level int, valid bool, a box) where level =1;
- */
-PG_FUNCTION_INFO_V1(btree_print);
-Datum btree_print(PG_FUNCTION_ARGS);
-Datum
-btree_print(PG_FUNCTION_ARGS)
-{
-	ReturnSetInfo  *rsinfo = gevel_get_materialized_rsinfo(fcinfo);
-	Oid				relOid = gevel_resolve_index_oid(fcinfo);
-	Relation		index;
-	bool			include_tids = false;
-	TupleDesc		tupdesc;
-	Tuplestorestate *tupstore;
-	BlockNumber		totalBlocks;
-	Buffer			rootbuf;
-	BlockNumber		rootBlk = P_NONE;
-	int				idx_natts;
-	int				out_natts;
-	Datum		   *dvalues;
-	bool		   *nulls;
-	BufferAccessStrategy strategy;
-	gevel_visited_hash *visited;
-	MemoryContext	tmpctx;
-	GevelPrintStackElem *stack;
-	int				stack_len = 0;
-	int				stack_cap = 64;
-
-	index = btree_index_open(relOid);
-	tupdesc = gevel_build_tree_print_tupdesc(index, rsinfo, &include_tids);
-	tupstore = gevel_init_materialized_srf(fcinfo, tupdesc);
-
-	totalBlocks = RelationGetNumberOfBlocks(index);
-	if (totalBlocks == 0)
-	{
-		btree_index_close(index);
-		return (Datum) 0;
-	}
+	Buffer		rootbuf;
+	BlockNumber rootBlk = P_NONE;
+
+	if (*totalBlocks == 0)
+		return P_NONE;
 
 	rootbuf = _bt_gettrueroot(index);
 	if (BufferIsValid(rootbuf))
@@ -2910,40 +2518,53 @@ btree_print(PG_FUNCTION_ARGS)
 		rootBlk = BufferGetBlockNumber(rootbuf);
 		UnlockReleaseBuffer(rootbuf);
 	}
-	if (rootBlk == P_NONE || !gevel_blkno_in_range(index, rootBlk, &totalBlocks))
-	{
-		btree_index_close(index);
-		return (Datum) 0;
-	}
 
-	idx_natts = index->rd_att->natts;
-	out_natts = idx_natts + (include_tids ? 4 : 2);
-	dvalues = (Datum *) palloc(out_natts * sizeof(Datum));
-	nulls = (bool *) palloc(out_natts * sizeof(bool));
+	if (rootBlk == P_NONE || !gevel_blkno_in_range(index, rootBlk, totalBlocks))
+		return P_NONE;
+
+	return rootBlk;
+}
+
+/*
+ * Depth-first walk for B-Tree statistics collection (stat_out != NULL)
+ * and tree structure dump (tree_out != NULL).
+ */
+static void
+gevel_btree_walk(Relation index, int maxlevel, IdxStat *stat_out, StringInfo tree_out)
+{
+	BlockNumber			 totalBlocks = RelationGetNumberOfBlocks(index);
+	BlockNumber			 rootBlk;
+	BufferAccessStrategy strategy;
+	gevel_visited_hash	*visited;
+	GevelBlockStack		 stack;
+
+	if (stat_out != NULL)
+		memset(stat_out, 0, sizeof(IdxStat));
+
+	rootBlk = gevel_btree_get_root_blkno(index, &totalBlocks);
+	if (rootBlk == P_NONE)
+		return;
+
 	strategy = GetAccessStrategy(BAS_BULKREAD);
 	visited = gevel_visited_init(Min(totalBlocks, 1024));
-	tmpctx = AllocSetContextCreate(CurrentMemoryContext,
-								   "btree_print_per_tuple",
-								   ALLOCSET_DEFAULT_SIZES);
-	stack = (GevelPrintStackElem *) palloc(sizeof(GevelPrintStackElem) * stack_cap);
+	gevel_stack_init(&stack, 64);
+	gevel_stack_push_unvisited(&stack, visited, index, &totalBlocks,
+							   P_NONE + 1, rootBlk, 0, 0, InvalidXLogRecPtr);
 
-	if (!gevel_visited_mark(visited, rootBlk))
-		gevel_print_stack_push(&stack, &stack_len, &stack_cap,
-							   rootBlk, 1, InvalidXLogRecPtr);
-
-	while (stack_len > 0)
+	while (stack.len > 0)
 	{
-		GevelPrintStackElem cur = stack[--stack_len];
+		GevelBlockStackElem cur = stack.elems[--stack.len];
 		Buffer				buffer;
 		Page				page;
-		PGAlignedBlock		pageCopy;
-		Page				p;
 		BTPageOpaque		opaque;
-		OffsetNumber		maxoff;
-		OffsetNumber		off;
+		OffsetNumber		i,
+							firstkey,
+							maxoff;
 		bool				isLeaf;
+		bool				descend;
 		bool				incompleteSplit;
 		BlockNumber			nextBlk;
+		int					numTuples = 0;
 		BlockNumber			children_buf[256];
 		BlockNumber		   *children = NULL;
 		int					nchildren = 0;
@@ -2960,8 +2581,199 @@ btree_print(PG_FUNCTION_ARGS)
 			continue;
 		}
 
-		memcpy(pageCopy.data, page, BLCKSZ);
+		firstkey = P_FIRSTDATAKEY(opaque);
+		maxoff = PageGetMaxOffsetNumber(page);
+		isLeaf = P_ISLEAF(opaque);
+		descend = !isLeaf && (maxlevel < 0 || cur.level < maxlevel);
+		incompleteSplit = P_INCOMPLETE_SPLIT(opaque) && !P_RIGHTMOST(opaque);
+		nextBlk = opaque->btpo_next;
+
+		if (stat_out != NULL)
+		{
+			int exactFree = (int) PageGetExactFreeSpace(page);
+			int used = ((int) BTREE_USABLE_PAGESIZE > exactFree)
+						   ? ((int) BTREE_USABLE_PAGESIZE - exactFree)
+						   : 0;
+
+			stat_out->numpages++;
+			stat_out->tuplesize += used;
+			stat_out->totalsize += BLCKSZ;
+			if (cur.level > stat_out->level)
+				stat_out->level = cur.level;
+			if (isLeaf)
+			{
+				stat_out->numleafpages++;
+				stat_out->leaftuplesize += used;
+			}
+		}
+
+		if (descend && maxoff >= firstkey)
+			children = (maxoff <= (OffsetNumber) lengthof(children_buf))
+							? children_buf
+							: (BlockNumber *) palloc(sizeof(BlockNumber) * maxoff);
+
+		for (i = firstkey; i <= maxoff; i = OffsetNumberNext(i))
+		{
+			ItemId		iid = PageGetItemId(page, i);
+			IndexTuple	itup;
+
+			if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
+				continue;
+
+			numTuples++;
+			if (stat_out != NULL)
+			{
+				int npost = 1;
+
+				if (isLeaf)
+				{
+					itup = (IndexTuple) PageGetItem(page, iid);
+					if (BTreeTupleIsPosting(itup))
+						npost = BTreeTupleGetNPosting(itup);
+					stat_out->numleaftuple += npost;
+				}
+				stat_out->numtuple += npost;
+				if (ItemIdIsDead(iid))
+					stat_out->numinvalidtuple += npost;
+			}
+
+			if (descend)
+			{
+				itup = (IndexTuple) PageGetItem(page, iid);
+				children[nchildren++] = BTreeTupleGetDownLink(itup);
+			}
+		}
+
 		_bt_relbuf(index, buffer);
+
+		if (tree_out != NULL)
+		{
+			appendStringInfoSpaces(tree_out, cur.level * 4);
+			appendStringInfo(tree_out, "lvl: %d, blk: %u, numTuples: %d\n",
+							 cur.level, cur.blk, numTuples);
+		}
+
+		/* Push incomplete split sibling first, then children in reverse for left-to-right DFS */
+		if (incompleteSplit)
+			gevel_stack_push_unvisited(&stack, visited, index, &totalBlocks,
+									   P_NONE + 1, nextBlk, cur.level, 0,
+									   InvalidXLogRecPtr);
+
+		if (children != NULL)
+		{
+			gevel_stack_push_children(&stack, visited, index, &totalBlocks,
+									  P_NONE + 1, children, NULL, nchildren,
+									  cur.level + 1, InvalidXLogRecPtr);
+			if (children != children_buf)
+				pfree(children);
+		}
+	}
+
+	gevel_stack_free(&stack);
+	gevel_visited_free(visited);
+	FreeAccessStrategy(strategy);
+}
+
+static void
+gevel_emit_btree_stat_record(ReturnSetInfo *rsinfo,
+							 Relation heapRel pg_attribute_unused(),
+							 Relation index, Oid idxOid)
+{
+	IdxStat info;
+
+	gevel_btree_walk(index, -1, &info, NULL);
+	gevel_put_idx_stat_record(rsinfo, idxOid, &info);
+}
+
+PG_FUNCTION_INFO_V1(btree_stat);
+Datum
+btree_stat(PG_FUNCTION_ARGS)
+{
+	Oid			relOid = gevel_resolve_index_oid(fcinfo);
+	Relation	index = gevel_index_open(relOid, BTREE_AM_OID);
+	IdxStat		info;
+
+	gevel_btree_walk(index, -1, &info, NULL);
+	gevel_index_close(index);
+
+	PG_RETURN_TEXT_P(gevel_format_idx_stat(&info));
+}
+
+PG_FUNCTION_INFO_V1(btree_stat_record);
+Datum
+btree_stat_record(PG_FUNCTION_ARGS)
+{
+	return gevel_stat_record_common(fcinfo, BTREE_AM_OID, false,
+									gevel_emit_btree_stat_record);
+}
+
+PG_FUNCTION_INFO_V1(btree_tree);
+Datum
+btree_tree(PG_FUNCTION_ARGS)
+{
+	Oid				relOid = gevel_resolve_index_oid(fcinfo);
+	Relation		index = gevel_index_open(relOid, BTREE_AM_OID);
+	int				maxlevel = (PG_NARGS() > 1) ? PG_GETARG_INT32(1) : -1;
+	StringInfoData	out;
+
+	initStringInfo(&out);
+	gevel_btree_walk(index, maxlevel, NULL, &out);
+	gevel_index_close(index);
+
+	PG_RETURN_TEXT_P(gevel_stringinfo_to_text(&out));
+}
+
+PG_FUNCTION_INFO_V1(btree_print);
+Datum
+btree_print(PG_FUNCTION_ARGS)
+{
+	GevelTreePrintCtx ctx;
+	BlockNumber		  rootBlk;
+
+	if (!gevel_tree_print_begin(fcinfo, BTREE_AM_OID, &ctx))
+		return (Datum) 0;
+
+	rootBlk = gevel_btree_get_root_blkno(ctx.index, &ctx.totalBlocks);
+	if (rootBlk == P_NONE)
+	{
+		gevel_tree_print_end(&ctx);
+		return (Datum) 0;
+	}
+
+	gevel_stack_push_unvisited(&ctx.stack, ctx.visited, ctx.index, &ctx.totalBlocks,
+							   P_NONE + 1, rootBlk, 1, 0, InvalidXLogRecPtr);
+
+	while (ctx.stack.len > 0)
+	{
+		GevelBlockStackElem cur = ctx.stack.elems[--ctx.stack.len];
+		Buffer				buffer;
+		Page				page;
+		PGAlignedBlock		pageCopy;
+		Page				p;
+		BTPageOpaque		opaque;
+		OffsetNumber		maxoff;
+		OffsetNumber		off;
+		bool				isLeaf;
+		bool				incompleteSplit;
+		BlockNumber			nextBlk;
+		BlockNumber			children_buf[256];
+		BlockNumber		   *children = NULL;
+		int					nchildren = 0;
+
+		CHECK_FOR_INTERRUPTS();
+
+		buffer = gevel_bt_getbuf(ctx.index, cur.blk, ctx.strategy);
+		page = BufferGetPage(buffer);
+		opaque = (BTPageOpaque) PageGetSpecialPointer(page);
+
+		if (P_IGNORE(opaque))
+		{
+			_bt_relbuf(ctx.index, buffer);
+			continue;
+		}
+
+		memcpy(pageCopy.data, page, BLCKSZ);
+		_bt_relbuf(ctx.index, buffer);
 
 		p = (Page) pageCopy.data;
 		opaque = (BTPageOpaque) PageGetSpecialPointer(p);
@@ -2992,95 +2804,83 @@ btree_print(PG_FUNCTION_ARGS)
 			if (!isLeaf)
 			{
 				downlink = BTreeTupleGetDownLink(ituple);
-				if (downlink != P_NONE && gevel_blkno_in_range(index, downlink, &totalBlocks))
+				if (downlink != P_NONE)
 					children[nchildren++] = downlink;
 			}
 
-			MemoryContextReset(tmpctx);
-			oldcontext = MemoryContextSwitchTo(tmpctx);
+			MemoryContextReset(ctx.tmpctx);
+			oldcontext = MemoryContextSwitchTo(ctx.tmpctx);
 
-			dvalues[0] = Int32GetDatum(cur.level);
-			nulls[0] = false;
-			dvalues[1] = BoolGetDatum(!ItemIdIsDead(iid));
-			nulls[1] = false;
+			ctx.dvalues[0] = Int32GetDatum(cur.level);
+			ctx.nulls[0] = false;
+			ctx.dvalues[1] = BoolGetDatum(!ItemIdIsDead(iid));
+			ctx.nulls[1] = false;
 
-			tup_natts = BTreeTupleGetNAtts(ituple, index);
-			gevel_extract_index_attrs(index, ituple, tup_natts, false,
-									  dvalues + 2, nulls + 2);
+			if (!isLeaf && off == P_FIRSTDATAKEY(opaque) && !BTreeTupleIsPivot(ituple))
+				tup_natts = 0;
+			else
+				tup_natts = BTreeTupleGetNAtts(ituple, ctx.index);
+			gevel_extract_index_attrs(ctx.index, ctx.tupdesc, ituple, tup_natts,
+									  false, ctx.dvalues + 2, ctx.nulls + 2);
 			MemoryContextSwitchTo(oldcontext);
 
 			npost = (isLeaf && BTreeTupleIsPosting(ituple))
 						? BTreeTupleGetNPosting(ituple)
 						: 1;
 
-			if (include_tids)
+			if (ctx.include_tids)
 			{
-				int				base = idx_natts + 2;
+				int				base = ctx.idx_natts + 2;
 				ItemPointerData tup_tid;
 				ItemPointerData target_tid;
 
 				ItemPointerSet(&tup_tid, cur.blk, off);
-				dvalues[base] = PointerGetDatum(&tup_tid);
-				nulls[base] = false;
-				dvalues[base + 1] = PointerGetDatum(&target_tid);
-				nulls[base + 1] = false;
+				ctx.dvalues[base] = PointerGetDatum(&tup_tid);
+				ctx.nulls[base] = false;
+				ctx.dvalues[base + 1] = PointerGetDatum(&target_tid);
+				ctx.nulls[base + 1] = false;
 
-				if (!isLeaf)
+				for (pidx = 0; pidx < npost; pidx++)
 				{
-					ItemPointerSet(&target_tid, downlink, 0);
-					tuplestore_putvalues(tupstore, rsinfo->setDesc, dvalues, nulls);
-				}
-				else if (BTreeTupleIsPosting(ituple))
-				{
-					for (pidx = 0; pidx < npost; pidx++)
-					{
+					if (!isLeaf)
+						ItemPointerSet(&target_tid, downlink, 0);
+					else if (BTreeTupleIsPosting(ituple))
 						target_tid = *BTreeTupleGetPostingN(ituple, pidx);
-						tuplestore_putvalues(tupstore, rsinfo->setDesc, dvalues, nulls);
-					}
-				}
-				else
-				{
-					target_tid = ituple->t_tid;
-					tuplestore_putvalues(tupstore, rsinfo->setDesc, dvalues, nulls);
+					else
+						target_tid = ituple->t_tid;
+
+					tuplestore_putvalues(ctx.tupstore, ctx.tupdesc, ctx.dvalues, ctx.nulls);
 				}
 			}
 			else
 			{
 				for (pidx = 0; pidx < npost; pidx++)
-					tuplestore_putvalues(tupstore, rsinfo->setDesc, dvalues, nulls);
+					tuplestore_putvalues(ctx.tupstore, ctx.tupdesc, ctx.dvalues, ctx.nulls);
 			}
 		}
 
 		/* Push incomplete split sibling first, then children in reverse for left-to-right DFS */
-		if (incompleteSplit && gevel_blkno_in_range(index, nextBlk, &totalBlocks) &&
-			!gevel_visited_mark(visited, nextBlk))
-			gevel_print_stack_push(&stack, &stack_len, &stack_cap,
-								   nextBlk, cur.level, InvalidXLogRecPtr);
+		if (incompleteSplit)
+			gevel_stack_push_unvisited(&ctx.stack, ctx.visited, ctx.index, &ctx.totalBlocks,
+									   P_NONE + 1, nextBlk, cur.level, 0, InvalidXLogRecPtr);
 
 		if (children != NULL)
 		{
-			int c;
-
-			for (c = nchildren - 1; c >= 0; c--)
-			{
-				if (!gevel_visited_mark(visited, children[c]))
-					gevel_print_stack_push(&stack, &stack_len, &stack_cap,
-										   children[c], cur.level + 1, InvalidXLogRecPtr);
-			}
+			gevel_stack_push_children(&ctx.stack, ctx.visited, ctx.index, &ctx.totalBlocks,
+									  P_NONE + 1, children, NULL, nchildren,
+									  cur.level + 1, InvalidXLogRecPtr);
 			if (children != children_buf)
 				pfree(children);
 		}
 	}
 
-	pfree(stack);
-	pfree(dvalues);
-	pfree(nulls);
-	MemoryContextDelete(tmpctx);
-	gevel_visited_free(visited);
-	FreeAccessStrategy(strategy);
-	btree_index_close(index);
+	gevel_tree_print_end(&ctx);
 	return (Datum) 0;
 }
+
+/* ================================================================
+ * BRIN inspection functions
+ * ================================================================ */
 
 typedef struct BrinPageStat
 {
@@ -3095,6 +2895,8 @@ typedef struct BrinPageStat
 static void
 gevel_compute_brin_stat(Relation heapRel, Relation index, BrinPageStat *st)
 {
+	BlockNumber indexNumBlocks = RelationGetNumberOfBlocks(index);
+	BlockNumber blkno;
 	BlockNumber startBlk;
 	BlockNumber heapNumBlocks;
 	BlockNumber pagesPerRange;
@@ -3104,46 +2906,40 @@ gevel_compute_brin_stat(Relation heapRel, Relation index, BrinPageStat *st)
 
 	memset(st, 0, sizeof(BrinPageStat));
 
+	if (indexNumBlocks == 0)
+		return;
+
 	revmap = GEVEL_BRIN_REVMAP_INIT(index, &pagesPerRange);
 	strategy = GetAccessStrategy(BAS_BULKREAD);
 
-	/* Count physical revmap and regular pages without double-counting */
+	for (blkno = 1; blkno < indexNumBlocks; blkno++)
 	{
-		BlockNumber indexNumBlocks = RelationGetNumberOfBlocks(index);
-		BlockNumber blkno;
+		Buffer	idxBuf;
+		Page	idxPage;
 
-		for (blkno = 1; blkno < indexNumBlocks; blkno++)
+		CHECK_FOR_INTERRUPTS();
+
+		idxBuf = gevel_read_lock_buffer(index, blkno, strategy);
+		idxPage = BufferGetPage(idxBuf);
+
+		if (!PageIsNew(idxPage))
 		{
-			Buffer	idxBuf;
-			Page	idxPage;
-
-			CHECK_FOR_INTERRUPTS();
-
-			idxBuf = gevel_read_buffer(index, blkno, strategy);
-			LockBuffer(idxBuf, BUFFER_LOCK_SHARE);
-			idxPage = BufferGetPage(idxBuf);
-
-			if (!PageIsNew(idxPage))
+			if (BRIN_IS_REVMAP_PAGE(idxPage))
+				st->numRevmapPages++;
+			else if (BRIN_IS_REGULAR_PAGE(idxPage))
 			{
-				if (BRIN_IS_REVMAP_PAGE(idxPage))
-					st->numRevmapPages++;
-				else if (BRIN_IS_REGULAR_PAGE(idxPage))
-				{
-					st->numRegularPages++;
-					st->freeSpace += PageGetFreeSpace(idxPage);
-				}
+				st->numRegularPages++;
+				st->freeSpace += PageGetFreeSpace(idxPage);
 			}
-
-			UnlockReleaseBuffer(idxBuf);
 		}
+
+		UnlockReleaseBuffer(idxBuf);
 	}
 
-	/* Determine range of pages to process */
 	heapNumBlocks = RelationGetNumberOfBlocks(heapRel);
 	startBlk = 0;
 	buf = InvalidBuffer;
 
-	/* Scan the revmap for tuple counts, unsummarized ranges, and used space */
 	for (; startBlk < heapNumBlocks; )
 	{
 		BrinTuple  *tup;
@@ -3152,7 +2948,6 @@ gevel_compute_brin_stat(Relation heapRel, Relation index, BrinPageStat *st)
 
 		CHECK_FOR_INTERRUPTS();
 
-		/* Get on-disk tuple */
 		tup = GEVEL_BRIN_GET_TUPLE(revmap, startBlk, &buf, &off, &tupSize,
 								   BUFFER_LOCK_SHARE);
 
@@ -3164,7 +2959,6 @@ gevel_compute_brin_stat(Relation heapRel, Relation index, BrinPageStat *st)
 				LockBuffer(buf, BUFFER_LOCK_UNLOCK);
 		}
 		else
-			/* Unsummarized heap page range */
 			st->numUnsummarizedRanges++;
 
 		if (heapNumBlocks - startBlk <= pagesPerRange)
@@ -3179,26 +2973,19 @@ gevel_compute_brin_stat(Relation heapRel, Relation index, BrinPageStat *st)
 	brinRevmapTerminate(revmap);
 }
 
-/*
- * Print some statistic about brin index
- * SELECT brin_stat(INDEXNAME);
- */
 PG_FUNCTION_INFO_V1(brin_stat);
-Datum brin_stat(PG_FUNCTION_ARGS);
 Datum
 brin_stat(PG_FUNCTION_ARGS)
 {
-	Oid			indexOid = gevel_resolve_index_oid(fcinfo);
-	Relation	index;
-	Relation	heapRel;
-	BrinPageStat st;
-	StringInfoData out;
+	Oid				indexOid = gevel_resolve_index_oid(fcinfo);
+	Relation		index;
+	Relation		heapRel;
+	BrinPageStat	st;
+	StringInfoData	out;
 
 	gevel_open_heap_and_index(indexOid, BRIN_AM_OID, &heapRel, &index);
-
 	gevel_compute_brin_stat(heapRel, index, &st);
-
-	brin_index_close(index);
+	gevel_index_close(index);
 	table_close(heapRel, AccessShareLock);
 
 	initStringInfo(&out);
@@ -3214,58 +3001,39 @@ brin_stat(PG_FUNCTION_ARGS)
 		st.numRegularPages,
 		st.numTuples,
 		st.usedSpace,
-		st.freeSpace
-		);
+		st.freeSpace);
 
 	PG_RETURN_TEXT_P(gevel_stringinfo_to_text(&out));
 }
 
+static void
+gevel_emit_brin_stat_record(ReturnSetInfo *rsinfo, Relation heapRel,
+							Relation index, Oid idxOid)
+{
+	BrinPageStat	st;
+	Datum			values[7];
+	bool			nulls[7];
+
+	gevel_compute_brin_stat(heapRel, index, &st);
+
+	memset(nulls, false, sizeof(nulls));
+	values[0] = ObjectIdGetDatum(idxOid);
+	values[1] = Int64GetDatum((int64) st.numRevmapPages);
+	values[2] = Int64GetDatum((int64) st.numUnsummarizedRanges);
+	values[3] = Int64GetDatum((int64) st.numRegularPages);
+	values[4] = Int64GetDatum((int64) st.numTuples);
+	values[5] = Int64GetDatum((int64) st.usedSpace);
+	values[6] = Int64GetDatum((int64) st.freeSpace);
+
+	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+}
+
 PG_FUNCTION_INFO_V1(brin_stat_record);
-Datum brin_stat_record(PG_FUNCTION_ARGS);
 Datum
 brin_stat_record(PG_FUNCTION_ARGS)
 {
-	Oid				rootOid = gevel_resolve_index_oid(fcinfo);
-	ReturnSetInfo  *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
-	List		   *indexes;
-	ListCell	   *lc;
-
-	InitMaterializedSRF(fcinfo, 0);
-	indexes = gevel_resolve_target_indexes(rootOid, BRIN_AM_OID, false);
-
-	foreach(lc, indexes)
-	{
-		Oid				idxOid = lfirst_oid(lc);
-		Relation		heapRel;
-		Relation		index;
-		BrinPageStat	st;
-		Datum			values[7];
-		bool			nulls[7];
-
-		if (!OidIsValid(IndexGetRelation(idxOid, true)))
-			continue;
-
-		gevel_open_heap_and_index(idxOid, BRIN_AM_OID, &heapRel, &index);
-
-		gevel_compute_brin_stat(heapRel, index, &st);
-
-		brin_index_close(index);
-		table_close(heapRel, AccessShareLock);
-
-		memset(nulls, false, sizeof(nulls));
-		values[0] = ObjectIdGetDatum(idxOid);
-		values[1] = Int64GetDatum((int64) st.numRevmapPages);
-		values[2] = Int64GetDatum((int64) st.numUnsummarizedRanges);
-		values[3] = Int64GetDatum((int64) st.numRegularPages);
-		values[4] = Int64GetDatum((int64) st.numTuples);
-		values[5] = Int64GetDatum((int64) st.usedSpace);
-		values[6] = Int64GetDatum((int64) st.freeSpace);
-
-		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
-	}
-
-	list_free(indexes);
-	return (Datum) 0;
+	return gevel_stat_record_common(fcinfo, BRIN_AM_OID, true,
+									gevel_emit_brin_stat_record);
 }
 
 /*
@@ -3333,6 +3101,13 @@ gevel_brin_print_internal(Oid indexOid, ReturnSetInfo *rsinfo, StringInfo text_o
 	gevel_open_heap_and_index(indexOid, BRIN_AM_OID, &heapRel, &index);
 
 	numBlocks = RelationGetNumberOfBlocks(heapRel);
+	if (numBlocks == 0 || RelationGetNumberOfBlocks(index) == 0)
+	{
+		gevel_index_close(index);
+		table_close(heapRel, AccessShareLock);
+		return;
+	}
+
 	revmap = GEVEL_BRIN_REVMAP_INIT(index, &pagesPerRange);
 	bdesc = brin_build_desc(index);
 	dtup = brin_new_memtuple(bdesc);
@@ -3364,26 +3139,25 @@ gevel_brin_print_internal(Oid indexOid, ReturnSetInfo *rsinfo, StringInfo text_o
 
 	for (heapBlk = 0; heapBlk < numBlocks; )
 	{
-		BlockNumber		rangePages;
+		BlockNumber		rangePages = Min(pagesPerRange, numBlocks - heapBlk);
+		BlockNumber		endBlk = heapBlk + rangePages - 1;
 		BrinTuple	   *tup;
 		OffsetNumber	off = InvalidOffsetNumber;
 		Size			tupSize = 0;
+		bool			is_placeholder = false;
+		bool			is_empty = false;
+		BlockNumber		tup_blkno = InvalidBlockNumber;
 
 		CHECK_FOR_INTERRUPTS();
-
-		if (numBlocks - heapBlk < pagesPerRange)
-			rangePages = numBlocks - heapBlk;
-		else
-			rangePages = pagesPerRange;
 
 		tup = GEVEL_BRIN_GET_TUPLE(revmap, heapBlk, &buf, &off, &tupSize,
 								   BUFFER_LOCK_SHARE);
 
 		if (tup)
 		{
-			bool		is_placeholder = BrinTupleIsPlaceholder(tup);
-			bool		is_empty = BrinTupleIsEmptyRange(tup);
-			BlockNumber	tup_blkno = BufferGetBlockNumber(buf);
+			is_placeholder = BrinTupleIsPlaceholder(tup);
+			is_empty = BrinTupleIsEmptyRange(tup);
+			tup_blkno = BufferGetBlockNumber(buf);
 
 			if (!is_placeholder && !is_empty)
 				brin_deform_tuple(bdesc, tup, dtup);
@@ -3399,82 +3173,62 @@ gevel_brin_print_internal(Oid indexOid, ReturnSetInfo *rsinfo, StringInfo text_o
 					appendStringInfoString(&vals, "-");
 			}
 			else
-			{
 				format_brin_memtuple_values(&vals, bdesc, outfuncs, dtup);
-			}
+		}
 
-			if (rsinfo != NULL)
+		if (rsinfo != NULL)
+		{
+			ItemPointerData tup_tid;
+			Datum			values[8];
+			bool			nulls[8];
+			text		   *val_text = NULL;
+
+			memset(nulls, true, sizeof(nulls));
+			values[0] = Int64GetDatum((int64) heapBlk);
+			nulls[0] = false;
+			values[1] = Int64GetDatum((int64) endBlk);
+			nulls[1] = false;
+			values[2] = BoolGetDatum(tup != NULL);
+			nulls[2] = false;
+
+			if (tup)
 			{
-				ItemPointerData tup_tid;
-				Datum			values[8];
-				bool			nulls[8];
-				text		   *val_text = NULL;
-
-				memset(nulls, false, sizeof(nulls));
-				values[0] = Int64GetDatum((int64) heapBlk);
-				values[1] = Int64GetDatum((int64) (heapBlk + rangePages - 1));
 				ItemPointerSet(&tup_tid, tup_blkno, off);
-				values[2] = BoolGetDatum(true);
 				values[3] = PointerGetDatum(&tup_tid);
+				nulls[3] = false;
 				values[4] = Int32GetDatum((int32) tupSize);
+				nulls[4] = false;
 				values[5] = BoolGetDatum(is_placeholder);
+				nulls[5] = false;
 				values[6] = BoolGetDatum(is_empty);
+				nulls[6] = false;
 
-				if (is_placeholder || is_empty)
-				{
-					values[7] = (Datum) 0;
-					nulls[7] = true;
-				}
-				else
+				if (!is_placeholder && !is_empty)
 				{
 					val_text = cstring_to_text_with_len(vals.data, vals.len);
 					values[7] = PointerGetDatum(val_text);
+					nulls[7] = false;
 				}
+			}
 
-				tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
-				if (val_text)
-					pfree(val_text);
-			}
-			else
-			{
-				appendStringInfo(text_out,
-								 "Start block: %u; end block: %u; summarized: yes; tid: (%u,%u); size: %zu; placeholder: %s; empty: %s; values: %s\n",
-								 heapBlk,
-								 heapBlk + rangePages - 1,
-								 tup_blkno,
-								 off,
-								 tupSize,
-								 is_placeholder ? "true" : "false",
-								 is_empty ? "true" : "false",
-								 vals.data);
-			}
+			tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+			if (val_text)
+				pfree(val_text);
+		}
+		else if (tup)
+		{
+			appendStringInfo(text_out,
+							 "Start block: %u; end block: %u; summarized: yes; tid: (%u,%u); size: %zu; placeholder: %s; empty: %s; values: %s\n",
+							 heapBlk, endBlk, tup_blkno, off, tupSize,
+							 is_placeholder ? "true" : "false",
+							 is_empty ? "true" : "false",
+							 vals.data);
 		}
 		else
 		{
-			if (rsinfo != NULL)
-			{
-				Datum	values[8];
-				bool	nulls[8];
-
-				memset(nulls, false, sizeof(nulls));
-				values[0] = Int64GetDatum((int64) heapBlk);
-				values[1] = Int64GetDatum((int64) (heapBlk + rangePages - 1));
-				values[2] = BoolGetDatum(false);
-				nulls[3] = true;
-				nulls[4] = true;
-				nulls[5] = true;
-				nulls[6] = true;
-				nulls[7] = true;
-
-				tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
-			}
-			else
-			{
-				appendStringInfo(text_out,
-								 "Start block: %u; end block: %u; summarized: no\n",
-								 heapBlk,
-								 heapBlk + rangePages - 1);
-			}
+			appendStringInfo(text_out,
+							 "Start block: %u; end block: %u; summarized: no\n",
+							 heapBlk, endBlk);
 		}
 
 		if (numBlocks - heapBlk <= pagesPerRange)
@@ -3492,15 +3246,11 @@ gevel_brin_print_internal(Oid indexOid, ReturnSetInfo *rsinfo, StringInfo text_o
 	pfree(dtup);
 	brin_free_desc(bdesc);
 	brinRevmapTerminate(revmap);
-	brin_index_close(index);
+	gevel_index_close(index);
 	table_close(heapRel, AccessShareLock);
 }
 
-/*
- * Print BRIN page range summary status and decoded tuples from revmap
- */
 PG_FUNCTION_INFO_V1(brin_print);
-Datum brin_print(PG_FUNCTION_ARGS);
 Datum
 brin_print(PG_FUNCTION_ARGS)
 {
@@ -3513,7 +3263,6 @@ brin_print(PG_FUNCTION_ARGS)
 }
 
 PG_FUNCTION_INFO_V1(brin_print_record);
-Datum brin_print_record(PG_FUNCTION_ARGS);
 Datum
 brin_print_record(PG_FUNCTION_ARGS)
 {

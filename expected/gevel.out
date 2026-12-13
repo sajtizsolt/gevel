@@ -1280,6 +1280,61 @@ ORDER BY payload;
 (4 rows)
 
 DROP TABLE test_gist_multi_null;
+-- B-Tree name_ops (CSTRINGOID -> NAMEOID must zero-pad without heap over-read)
+CREATE TABLE test_btree_name (n name, extra name);
+INSERT INTO test_btree_name VALUES
+  ('a', 'inc_a'),
+  ('b', 'inc_b'),
+  ('long_canary_name_value_0123456789_padding', 'inc_long');
+CREATE INDEX idx_test_btree_name ON test_btree_name USING btree (n) INCLUDE (extra);
+SELECT count(*) = 3 AS name_count_ok,
+       bool_and(record_image_eq(ROW(n), ROW(n::text::name))) AS name_key_image_ok,
+       bool_and(record_image_eq(ROW(extra), ROW(extra::text::name))) AS name_inc_image_ok
+FROM btree_print('idx_test_btree_name'::regclass)
+  AS t(level int, valid bool, n name, extra name);
+ name_count_ok | name_key_image_ok | name_inc_image_ok 
+---------------+-------------------+-------------------
+ t             | t                 | t
+(1 row)
+
+SELECT bool_and(relname IS NULL OR record_image_eq(ROW(relname), ROW(relname::text::name))) AS pg_class_name_image_ok
+FROM btree_print('pg_class_relname_nsp_index'::regclass)
+  AS t(level int, valid bool, relname name, relnamespace oid);
+ pg_class_name_image_ok 
+------------------------
+ t
+(1 row)
+
+DROP TABLE test_btree_name;
+-- Unlogged GiST index inspection (fake LSN/NSN handling)
+CREATE UNLOGGED TABLE test_gist_unlogged (b box);
+INSERT INTO test_gist_unlogged
+SELECT box(point(g, g), point(g + 1, g + 1))
+FROM generate_series(1, 300) g;
+CREATE INDEX idx_test_gist_unlogged ON test_gist_unlogged USING gist (b);
+INSERT INTO test_gist_unlogged
+SELECT box(point(g, g), point(g + 1, g + 1))
+FROM generate_series(301, 500) g;
+SELECT levels >= 2 AS unlogged_gist_levels_ok,
+       leaf_tuples = 500 AS unlogged_gist_tuples_ok
+FROM gist_stat_record('idx_test_gist_unlogged'::regclass);
+ unlogged_gist_levels_ok | unlogged_gist_tuples_ok 
+-------------------------+-------------------------
+ t                       | t
+(1 row)
+
+DROP TABLE test_gist_unlogged;
+-- Partitioned BRIN index via brin_stat_record
+CREATE INDEX idx_test_part_brin ON test_part USING brin (id);
+SELECT relid::text, revmap_pages, unsummarized_ranges, regular_pages, tuples
+FROM brin_stat_record('idx_test_part_brin'::regclass)
+ORDER BY relid::text;
+        relid        | revmap_pages | unsummarized_ranges | regular_pages | tuples 
+---------------------+--------------+---------------------+---------------+--------
+ test_part_1_id_idx1 |            1 |                   0 |             1 |      1
+ test_part_2_id_idx1 |            1 |                   0 |             1 |      1
+(2 rows)
+
 -- ================================================================
 -- 9. Teardown
 -- ================================================================
