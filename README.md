@@ -99,6 +99,8 @@ SELECT gin_count_estimate('my_gin_idx'::regclass, to_tsquery('english', 'query')
 
 `gin_stat` includes entries still in the pending list (`fastupdate = on`). It reads the first column; for others, pass the column number, starting from 0: `gin_stat('my_gin_idx'::regclass, 1)`.
 
+`gin_count_estimate` counts what the index knows: deleted rows count until `VACUUM` removes them, and a phrase search counts every row that has all its words. It counts each row once while the matches fit in `maintenance_work_mem`; 64 MB covers about 8 GB of table pages.
+
 ### SP-GiST
 ```sql
 SELECT spgist_stat('my_spgist_idx'::regclass);

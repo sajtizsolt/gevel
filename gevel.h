@@ -45,6 +45,18 @@ typedef struct
 	int		nestlevel;
 } GevelSavedUser;
 
+/* For reading an index in physical order: what is known about each page */
+typedef struct
+{
+	Relation	index;
+	Size		special_size;
+	BlockNumber	npages;
+	uint8	   *flags;
+} GevelPageMap;
+
+#define GEVEL_PAGE_ZERO		0x01
+#define GEVEL_PAGE_LINKED	0x02
+
 typedef void (*GevelStatRecordEmitFn)(ReturnSetInfo *rsinfo, Relation heapRel,
 									  Relation index, Oid idxOid);
 
@@ -92,6 +104,10 @@ extern void gevel_check_page(Relation index, BlockNumber blkno, Page page, Size 
 extern void gevel_read_page(Relation index, BlockNumber blkno, Size special_size,
 							BufferAccessStrategy strategy, Page copy);
 extern void gevel_check_items(Relation index, BlockNumber blkno, Page page);
+extern void gevel_page_map_begin(GevelPageMap *map, Relation index, Size special_size,
+								 Page metapage);
+extern void gevel_page_map_link(GevelPageMap *map, BlockNumber blkno, BlockNumber target);
+extern void gevel_page_map_end(GevelPageMap *map);
 extern Oid	gevel_resolve_index_oid(PG_FUNCTION_ARGS);
 extern Oid	gevel_resolve_index_name(PG_FUNCTION_ARGS);
 extern Relation gevel_index_open(Oid relOid, Oid expectedAmOid);

@@ -4,10 +4,14 @@
 #include "access/table.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_type.h"
+#include "commands/tablespace.h"
+#include "lib/binaryheap.h"
 #include "miscadmin.h"
 #include "nodes/tidbitmap.h"
 #include "tsearch/ts_utils.h"
 #include "utils/fmgroids.h"
+#include "utils/guc.h"
+#include "utils/logtape.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
 #include "utils/tuplestore.h"
@@ -259,91 +263,240 @@ gevel_gin_find_first_leaf(Relation index, GinState *ginstate,
  * The list is read first, like GIN scans do, so concurrent flushes lose
  * nothing.
  */
-typedef struct GevelGinPendingKey
+typedef struct GevelGinPendingItem
 {
-	Datum			key;
+	IndexTuple	itup;			/* a copy, with the heap TID in t_tid */
+	Datum		key;			/* points into itup */
 	GinNullCategory category;
-	ItemPointerData tid;		/* one heap TID while collecting */
-	ItemPointerData *tids;		/* after grouping: sorted, distinct */
-	int				ntids;
-} GevelGinPendingKey;
+} GevelGinPendingItem;
 
-typedef struct GevelGinCmpArg
+/* Sorted items: on tape, or the last ones in pending->items if tape is NULL */
+typedef struct GevelGinPendingRun
 {
-	GinState	   *ginstate;
-	OffsetNumber	attnum;
-} GevelGinCmpArg;
+	LogicalTape *tape;
+	GevelGinPendingItem next;
+} GevelGinPendingRun;
+
+typedef struct GevelGinPending
+{
+	GinState   *ginstate;
+	OffsetNumber attnum;
+
+	GevelGinPendingItem *items;
+	int			nitems;
+	int			maxitems;
+	int			nread;
+	Size		memused;
+
+	LogicalTapeSet *tapeset;
+	List	   *runs;
+	binaryheap *heap;			/* of the runs, by their next item */
+
+	/* The current key with its sorted, distinct heap TIDs; ntids is 0 at the end */
+	GevelGinPendingItem cur;
+	ItemPointerData *tids;
+	int			ntids;
+	int			maxtids;
+} GevelGinPending;
 
 static int
-gevel_gin_pending_cmp(const void *a, const void *b, void *arg)
+gevel_gin_pending_cmp_key(GevelGinPending *pending, const GevelGinPendingItem *item,
+						  Datum key, GinNullCategory category)
 {
-	const GevelGinPendingKey *ka = (const GevelGinPendingKey *) a;
-	const GevelGinPendingKey *kb = (const GevelGinPendingKey *) b;
-	GevelGinCmpArg *cmp = (GevelGinCmpArg *) arg;
-
-	return ginCompareEntries(cmp->ginstate, cmp->attnum,
-							 ka->key, ka->category, kb->key, kb->category);
+	return ginCompareEntries(pending->ginstate, pending->attnum,
+							 item->key, item->category, key, category);
 }
 
 /* Order by key, then heap TID */
 static int
-gevel_gin_pending_item_cmp(const void *a, const void *b, void *arg)
+gevel_gin_pending_cmp_item(const void *a, const void *b, void *arg)
 {
-	int			res = gevel_gin_pending_cmp(a, b, arg);
+	const GevelGinPendingItem *ia = (const GevelGinPendingItem *) a;
+	const GevelGinPendingItem *ib = (const GevelGinPendingItem *) b;
+	int			res = gevel_gin_pending_cmp_key((GevelGinPending *) arg, ia, ib->key, ib->category);
 
-	if (res != 0)
-		return res;
-	return ItemPointerCompare((ItemPointer) &((const GevelGinPendingKey *) a)->tid,
-							  (ItemPointer) &((const GevelGinPendingKey *) b)->tid);
+	return res != 0 ? res : ItemPointerCompare(&ia->itup->t_tid, &ib->itup->t_tid);
+}
+
+/* Reversed, because binaryheap keeps the largest first */
+static int
+gevel_gin_pending_cmp_run(Datum a, Datum b, void *arg)
+{
+	return gevel_gin_pending_cmp_item(&((GevelGinPendingRun *) DatumGetPointer(b))->next,
+									  &((GevelGinPendingRun *) DatumGetPointer(a))->next, arg);
+}
+
+static void
+gevel_gin_pending_add(GevelGinPending *pending, IndexTuple itup)
+{
+	GevelGinPendingItem *item;
+
+	if (pending->nitems == pending->maxitems)
+	{
+		pending->maxitems *= 2;
+		pending->items = (GevelGinPendingItem *)
+			repalloc_huge(pending->items, pending->maxitems * sizeof(GevelGinPendingItem));
+	}
+	item = &pending->items[pending->nitems++];
+	item->itup = itup;
+	item->key = gintuple_get_key(pending->ginstate, itup, &item->category);
+	pending->memused += GetMemoryChunkSpace(itup) + sizeof(GevelGinPendingItem);
+}
+
+/* The next tuple on tape, or NULL at the end */
+static IndexTuple
+gevel_gin_read_tape(LogicalTape *tape)
+{
+	IndexTupleData head;
+	IndexTuple	itup;
+	size_t		len = LogicalTapeRead(tape, &head, sizeof(head));
+
+	CHECK_FOR_INTERRUPTS();
+	if (len == 0)
+		return NULL;
+	itup = (IndexTuple) palloc(IndexTupleSize(&head));
+	*itup = head;
+	len += LogicalTapeRead(tape, itup + 1, IndexTupleSize(&head) - sizeof(head));
+	if (len != IndexTupleSize(&head))
+		elog(ERROR, "unexpected end of tape");
+	return itup;
+}
+
+/* Sort the items in memory and make them a run */
+static void
+gevel_gin_pending_end_run(GevelGinPending *pending, bool to_tape)
+{
+	GevelGinPendingRun *run = (GevelGinPendingRun *) palloc0(sizeof(GevelGinPendingRun));
+	int			i;
+
+	qsort_interruptible(pending->items, pending->nitems, sizeof(GevelGinPendingItem),
+						gevel_gin_pending_cmp_item, pending);
+	pending->runs = lappend(pending->runs, run);
+	if (!to_tape)
+		return;
+
+	run->tape = LogicalTapeCreate(pending->tapeset);
+	for (i = 0; i < pending->nitems; i++)
+	{
+		LogicalTapeWrite(run->tape, pending->items[i].itup, IndexTupleSize(pending->items[i].itup));
+		pfree(pending->items[i].itup);
+	}
+	LogicalTapeRewindForRead(run->tape, BLCKSZ);
+	pending->nitems = 0;
+	pending->memused = 0;
+}
+
+/* Load the next item of a run; false at its end */
+static bool
+gevel_gin_pending_advance_run(GevelGinPending *pending, GevelGinPendingRun *run)
+{
+	if (run->tape == NULL)
+	{
+		if (pending->nread == pending->nitems)
+			return false;
+		run->next = pending->items[pending->nread++];
+		return true;
+	}
+	run->next.itup = gevel_gin_read_tape(run->tape);
+	if (run->next.itup == NULL)
+		return false;
+	run->next.key = gintuple_get_key(pending->ginstate, run->next.itup, &run->next.category);
+	return true;
+}
+
+/* Go to the next key and collect its heap TIDs from all runs */
+static void
+gevel_gin_pending_next(GevelGinPending *pending)
+{
+	pending->ntids = 0;
+	while (!binaryheap_empty(pending->heap))
+	{
+		GevelGinPendingRun *run = (GevelGinPendingRun *)
+			DatumGetPointer(binaryheap_first(pending->heap));
+		GevelGinPendingItem item = run->next;
+
+		CHECK_FOR_INTERRUPTS();
+
+		if (pending->ntids > 0 &&
+			gevel_gin_pending_cmp_key(pending, &pending->cur, item.key, item.category) != 0)
+			break;
+
+		if (pending->ntids == pending->maxtids)
+		{
+			pending->maxtids *= 2;
+			pending->tids = (ItemPointerData *)
+				repalloc_huge(pending->tids, pending->maxtids * sizeof(ItemPointerData));
+		}
+		if (pending->ntids == 0)
+		{
+			if (pending->cur.itup != NULL)
+				pfree(pending->cur.itup);
+			pending->cur = item;
+			pending->tids[pending->ntids++] = item.itup->t_tid;
+		}
+		else
+		{
+			if (!ItemPointerEquals(&pending->tids[pending->ntids - 1], &item.itup->t_tid))
+				pending->tids[pending->ntids++] = item.itup->t_tid;
+			pfree(item.itup);
+		}
+
+		if (gevel_gin_pending_advance_run(pending, run))
+			binaryheap_replace_first(pending->heap, PointerGetDatum(run));
+		else
+			(void) binaryheap_remove_first(pending->heap);
+	}
 }
 
 /*
- * Pending-list keys of column attnum in entry-tree order, each with its
- * sorted, distinct heap TIDs.
+ * Collect the pending-list tuples of column attnum, for going through their
+ * keys in entry-tree order with gevel_gin_pending_next().  What doesn't fit in
+ * work_mem is sorted in parts on temporary tapes, which are then merged.
  */
-static GevelGinPendingKey *
-gevel_gin_collect_pending(Relation index, GinState *ginstate, OffsetNumber attnum,
-						  BufferAccessStrategy strategy, int *nkeys)
+static void
+gevel_gin_pending_begin(GevelGinPending *pending, Relation index, GinState *ginstate,
+						OffsetNumber attnum, BufferAccessStrategy strategy)
 {
+	Size		maxmem = work_mem * (Size) 1024;
+	LogicalTape *unsorted = NULL;
 	Buffer		metabuf;
 	Buffer		buf;
 	BlockNumber blkno;
 	gevel_visited_hash *visited;
-	GevelGinPendingKey *keys;
-	int			nitems = 0;
-	int			cap = 64;
-	ItemPointerData *alltids;
-	int			nout;
-	int			i;
-	GevelGinCmpArg cmparg;
+	ListCell   *lc;
 
-	*nkeys = 0;
+	memset(pending, 0, sizeof(GevelGinPending));
+	pending->ginstate = ginstate;
+	pending->attnum = attnum;
+	pending->maxitems = 64;
+	pending->items = (GevelGinPendingItem *) palloc(pending->maxitems * sizeof(GevelGinPendingItem));
+	pending->maxtids = 64;
+	pending->tids = (ItemPointerData *) palloc(pending->maxtids * sizeof(ItemPointerData));
+	PrepareTempTablespaces();
 
 	metabuf = gevel_read_lock_buffer(index, GIN_METAPAGE_BLKNO, strategy);
 	blkno = GinPageGetMeta(BufferGetPage(metabuf))->head;
-	if (blkno == InvalidBlockNumber)
-	{
-		UnlockReleaseBuffer(metabuf);
-		return NULL;
-	}
 	if (blkno == GIN_METAPAGE_BLKNO)
 		gevel_report_corruption(index, GIN_METAPAGE_BLKNO, "corrupted page");
 
-	/* Lock the head before releasing the metapage, as scanPendingInsert does */
-	buf = gevel_read_lock_buffer(index, blkno, strategy);
-	UnlockReleaseBuffer(metabuf);
-
-	keys = (GevelGinPendingKey *) palloc(sizeof(GevelGinPendingKey) * cap);
 	visited = gevel_visited_init(16);
-	gevel_visited_mark(visited, blkno);
-
-	for (;;)
+	buf = metabuf;
+	while (blkno != InvalidBlockNumber)
 	{
-		Page		page = BufferGetPage(buf);
+		Buffer		nextbuf;
+		Page		page;
 		OffsetNumber maxoff;
 		OffsetNumber off;
-		Buffer		nextbuf;
 
+		if (gevel_visited_mark(visited, blkno))
+			gevel_report_corruption(index, blkno, "a loop of links");
+
+		/* Lock coupling keeps a concurrent cleanup from deleting the next page */
+		nextbuf = gevel_read_lock_buffer(index, blkno, strategy);
+		UnlockReleaseBuffer(buf);
+		buf = nextbuf;
+
+		page = BufferGetPage(buf);
 		gevel_check_page(index, blkno, page, sizeof(GinPageOpaqueData));
 		if (!GinPageIsList(page))
 			gevel_report_corruption(index, blkno, "corrupted pending list");
@@ -353,70 +506,55 @@ gevel_gin_collect_pending(Relation index, GinState *ginstate, OffsetNumber attnu
 		for (off = FirstOffsetNumber; off <= maxoff; off = OffsetNumberNext(off))
 		{
 			IndexTuple	itup = (IndexTuple) PageGetItem(page, PageGetItemId(page, off));
+			GinNullCategory category;
 
 			if (gevel_gin_get_attrnum(index, blkno, ginstate, itup) != attnum)
 				continue;
+			(void) gevel_gin_get_key(index, blkno, ginstate, attnum, itup, &category);
 
-			if (nitems == cap)
+			if (pending->memused < maxmem)
 			{
-				cap *= 2;
-				keys = (GevelGinPendingKey *) repalloc_huge(keys, sizeof(GevelGinPendingKey) * cap);
+				gevel_gin_pending_add(pending, CopyIndexTuple(itup));
+				continue;
 			}
-			itup = CopyIndexTuple(itup);
-			keys[nitems].key = gevel_gin_get_key(index, blkno, ginstate, attnum, itup,
-												 &keys[nitems].category);
-			keys[nitems].tid = itup->t_tid;
-			keys[nitems].tids = NULL;
-			keys[nitems].ntids = 0;
-			nitems++;
+			/* Don't sort now, that would keep the page locked for long */
+			if (unsorted == NULL)
+			{
+				pending->tapeset = LogicalTapeSetCreate(false, NULL, -1);
+				unsorted = LogicalTapeCreate(pending->tapeset);
+			}
+			LogicalTapeWrite(unsorted, itup, IndexTupleSize(itup));
 		}
-
 		blkno = GinPageGetOpaque(page)->rightlink;
-		if (blkno == InvalidBlockNumber)
-		{
-			UnlockReleaseBuffer(buf);
-			break;
-		}
-		if (gevel_visited_mark(visited, blkno))
-			gevel_report_corruption(index, blkno, "a loop of links");
-
-		/* Lock coupling keeps a concurrent cleanup from deleting the next page */
-		nextbuf = gevel_read_lock_buffer(index, blkno, strategy);
-		UnlockReleaseBuffer(buf);
-		buf = nextbuf;
 	}
+	UnlockReleaseBuffer(buf);
 	gevel_visited_free(visited);
 
-	if (nitems == 0)
+	if (unsorted != NULL)
 	{
-		pfree(keys);
-		return NULL;
-	}
+		IndexTuple	itup;
 
-	cmparg.ginstate = ginstate;
-	cmparg.attnum = attnum;
-	qsort_interruptible(keys, nitems, sizeof(GevelGinPendingKey), gevel_gin_pending_item_cmp, &cmparg);
-
-	/* Collapse equal keys; each gets a slice of alltids */
-	alltids = (ItemPointerData *) MemoryContextAllocHuge(CurrentMemoryContext,
-														 sizeof(ItemPointerData) * nitems);
-	nout = -1;
-	for (i = 0; i < nitems; i++)
-	{
-		ItemPointerData tid = keys[i].tid;
-
-		if (nout < 0 || gevel_gin_pending_cmp(&keys[nout], &keys[i], &cmparg) != 0)
+		LogicalTapeRewindForRead(unsorted, BLCKSZ);
+		while ((itup = gevel_gin_read_tape(unsorted)) != NULL)
 		{
-			keys[++nout] = keys[i];
-			keys[nout].tids = &alltids[i];
-			keys[nout].ntids = 0;
+			if (pending->memused >= maxmem)
+				gevel_gin_pending_end_run(pending, true);
+			gevel_gin_pending_add(pending, itup);
 		}
-		else if (ItemPointerEquals(&keys[nout].tids[keys[nout].ntids - 1], &tid))
-			continue;
-		keys[nout].tids[keys[nout].ntids++] = tid;
+		LogicalTapeClose(unsorted);
 	}
-	*nkeys = nout + 1;
-	return keys;
+	if (pending->nitems > 0)
+		gevel_gin_pending_end_run(pending, false);
+
+	pending->heap = binaryheap_allocate(list_length(pending->runs) + 1,
+										gevel_gin_pending_cmp_run, pending);
+	foreach(lc, pending->runs)
+	{
+		(void) gevel_gin_pending_advance_run(pending, (GevelGinPendingRun *) lfirst(lc));
+		binaryheap_add_unordered(pending->heap, PointerGetDatum(lfirst(lc)));
+	}
+	binaryheap_build(pending->heap);
+	gevel_gin_pending_next(pending);
 }
 
 static void
@@ -448,16 +586,12 @@ gevel_gin_stat(PG_FUNCTION_ARGS, bool textarg)
 	Tuplestorestate *tupstore;
 	BufferAccessStrategy strategy;
 	gevel_visited_hash *visited_entry;
-	MemoryContext	pendctx;
 	MemoryContext	oldcontext;
 	PGAlignedBlock	pageCopy;
 	Page			p = (Page) pageCopy.data;
 	BlockNumber		blkno;
 	OffsetNumber	target_attnum;
-	GevelGinPendingKey *pending;
-	int				npending;
-	int				pi = 0;
-	GevelGinCmpArg	cmparg;
+	GevelGinPending	pending;
 
 	if (attnum < 0 || attnum >= index->rd_att->natts)
 	{
@@ -489,17 +623,8 @@ gevel_gin_stat(PG_FUNCTION_ARGS, bool textarg)
 
 	strategy = GetAccessStrategy(BAS_BULKREAD);
 	visited_entry = gevel_visited_init(64);
-	pendctx = AllocSetContextCreate(CurrentMemoryContext,
-									"gin_stat_pending_list",
-									ALLOCSET_DEFAULT_SIZES);
 	target_attnum = (OffsetNumber) (attnum + 1);
-	cmparg.ginstate = &ginstate;
-	cmparg.attnum = target_attnum;
-
-	oldcontext = MemoryContextSwitchTo(pendctx);
-	pending = gevel_gin_collect_pending(index, &ginstate, target_attnum,
-										strategy, &npending);
-	MemoryContextSwitchTo(oldcontext);
+	gevel_gin_pending_begin(&pending, index, &ginstate, target_attnum, strategy);
 
 	blkno = gevel_gin_find_first_leaf(index, &ginstate, target_attnum,
 									  strategy, visited_entry, p);
@@ -520,10 +645,9 @@ gevel_gin_stat(PG_FUNCTION_ARGS, bool textarg)
 				GinNullCategory category;
 				Datum			key;
 				int64			nrow;
-				GevelGinPendingKey cur;
+				int				cmp = 1;
 				const ItemPointerData *probe;
-				int				nprobe;
-				int				nmatched;
+				int				nmatched = 0;
 
 				CHECK_FOR_INTERRUPTS();
 
@@ -538,32 +662,20 @@ gevel_gin_stat(PG_FUNCTION_ARGS, bool textarg)
 				}
 
 				key = gevel_gin_get_key(index, blkno, &ginstate, target_attnum, itup, &category);
-				cur.key = key;
-				cur.category = category;
 
 				/* Pending-only keys that sort before this entry */
-				while (pi < npending &&
-					   gevel_gin_pending_cmp(&pending[pi], &cur, &cmparg) < 0)
+				while (pending.ntids > 0 &&
+					   (cmp = gevel_gin_pending_cmp_key(&pending, &pending.cur, key, category)) < 0)
 				{
-					gevel_gin_stat_put(tupstore, tupdesc, pending[pi].key,
-									   pending[pi].category, pending[pi].ntids);
-					pi++;
+					gevel_gin_stat_put(tupstore, tupdesc, pending.cur.key,
+									   pending.cur.category, pending.ntids);
+					gevel_gin_pending_next(&pending);
 				}
-
-				probe = NULL;
-				nprobe = 0;
-				if (pi < npending &&
-					gevel_gin_pending_cmp(&pending[pi], &cur, &cmparg) == 0)
-				{
-					probe = pending[pi].tids;
-					nprobe = pending[pi].ntids;
-					pi++;
-				}
-				nmatched = 0;
+				probe = (pending.ntids > 0 && cmp == 0) ? pending.tids : NULL;
 
 				if (GinIsPostingTree(itup))
 					nrow = gevel_gin_count_posting_tree(index, GinGetPostingTree(itup),
-														strategy, probe, nprobe, &nmatched);
+														strategy, probe, pending.ntids, &nmatched);
 				else if (probe != NULL)
 				{
 					int			nitems;
@@ -573,14 +685,19 @@ gevel_gin_stat(PG_FUNCTION_ARGS, bool textarg)
 					gevel_gin_posting_size(index, blkno, itup);
 					items = ginReadTuple(&ginstate, target_attnum, itup, &nitems);
 					nrow = nitems;
-					nmatched = gevel_gin_count_tid_matches(items, nitems, probe, nprobe, &probepos);
+					nmatched = gevel_gin_count_tid_matches(items, nitems, probe,
+														   pending.ntids, &probepos);
 					if (items != NULL)
 						pfree(items);
 				}
 				else
 					nrow = GinGetNPosting(itup);
 
-				nrow += Max(nprobe - nmatched, 0);
+				if (probe != NULL)
+				{
+					nrow += pending.ntids - nmatched;
+					gevel_gin_pending_next(&pending);
+				}
 
 				gevel_gin_stat_put(tupstore, tupdesc, key, category, nrow);
 			}
@@ -592,11 +709,12 @@ gevel_gin_stat(PG_FUNCTION_ARGS, bool textarg)
 		gevel_gin_read_entry_page(index, blkno, strategy, visited_entry, p);
 	}
 
-	for (; pi < npending; pi++)
-		gevel_gin_stat_put(tupstore, tupdesc, pending[pi].key,
-						   pending[pi].category, pending[pi].ntids);
+	for (; pending.ntids > 0; gevel_gin_pending_next(&pending))
+		gevel_gin_stat_put(tupstore, tupdesc, pending.cur.key,
+						   pending.cur.category, pending.ntids);
 
-	MemoryContextDelete(pendctx);
+	if (pending.tapeset != NULL)
+		LogicalTapeSetClose(pending.tapeset);
 	gevel_visited_free(visited_entry);
 	FreeAccessStrategy(strategy);
 	gevel_index_close(index);
@@ -646,17 +764,20 @@ static void
 gevel_gin_compute_statpage(Relation index, GinPageStat *st)
 {
 	BlockNumber blkno;
-	BlockNumber totalBlocks = RelationGetNumberOfBlocks(index);
 	BufferAccessStrategy strategy;
+	GevelPageMap map;
+	PGAlignedBlock metapage;
 
 	memset(st, 0, sizeof(GinPageStat));
 
-	if (totalBlocks <= GIN_ROOT_BLKNO)
-		return;
-
+	gevel_page_map_begin(&map, index, sizeof(GinPageOpaqueData), (Page) metapage.data);
+	gevel_page_map_link(&map, GIN_METAPAGE_BLKNO, GIN_ROOT_BLKNO);
+	blkno = GinPageGetMeta((Page) metapage.data)->head;
+	if (blkno != InvalidBlockNumber)
+		gevel_page_map_link(&map, GIN_METAPAGE_BLKNO, blkno);
 	strategy = GetAccessStrategy(BAS_BULKREAD);
 
-	for (blkno = GIN_ROOT_BLKNO; blkno < totalBlocks; blkno++)
+	for (blkno = GIN_ROOT_BLKNO; blkno < map.npages; blkno++)
 	{
 		Buffer		buffer;
 		Page		page;
@@ -667,11 +788,15 @@ gevel_gin_compute_statpage(Relation index, GinPageStat *st)
 		page = BufferGetPage(buffer);
 
 		if (!PageIsNew(page))
+		{
 			gevel_check_page(index, blkno, page, sizeof(GinPageOpaqueData));
+			if (!GinPageIsDeleted(page) && !GinPageRightMost(page))
+				gevel_page_map_link(&map, blkno, GinPageGetOpaque(page)->rightlink);
+		}
 
 		if (PageIsNew(page))
 		{
-			/* Uninitialized page */
+			map.flags[blkno] |= GEVEL_PAGE_ZERO;
 		}
 		else if (GinPageIsDeleted(page))
 		{
@@ -698,9 +823,17 @@ gevel_gin_compute_statpage(Relation index, GinPageStat *st)
 			}
 			else
 			{
+				OffsetNumber i,
+							 maxoff = GinPageGetOpaque(page)->maxoff;
+
+				if (maxoff > GinDataPageMaxDataSize / sizeof(PostingItem))
+					gevel_report_corruption(index, blkno, "corrupted page");
 				st->dataInnerPages++;
 				st->dataInnerFreeSpace += GinNonLeafDataPageGetFreeSpace(page);
-				st->dataInnerTuplesCount += GinPageGetOpaque(page)->maxoff;
+				st->dataInnerTuplesCount += maxoff;
+				for (i = FirstOffsetNumber; i <= maxoff; i = OffsetNumberNext(i))
+					gevel_page_map_link(&map, blkno,
+										PostingItemGetBlockNumber(GinDataPageGetPostingItem(page, i)));
 			}
 		}
 		else
@@ -727,6 +860,9 @@ gevel_gin_compute_statpage(Relation index, GinPageStat *st)
 				IndexTuple	itup = (IndexTuple) PageGetItem(page, PageGetItemId(page, i));
 				Size		dataOff = IndexInfoFindDataOffset(itup->t_info);
 
+				/* A downlink or the root of a posting tree */
+				if (!is_leaf || GinIsPostingTree(itup))
+					gevel_page_map_link(&map, blkno, GinItemPointerGetBlockNumber(&itup->t_tid));
 				if (is_leaf)
 				{
 					st->entryLeafTuplesCount++;
@@ -751,7 +887,8 @@ gevel_gin_compute_statpage(Relation index, GinPageStat *st)
 	}
 
 	FreeAccessStrategy(strategy);
-	st->totalPages = totalBlocks - 1;
+	gevel_page_map_end(&map);
+	st->totalPages = map.npages - 1;
 }
 
 PG_FUNCTION_INFO_V1(gin_statpage);
@@ -860,6 +997,14 @@ gin_statpage_record(PG_FUNCTION_ARGS)
 									gevel_gin_emit_statpage_record);
 }
 
+/* TS_execute() callback for a row that has none of the plain words in the query */
+static TSTernaryValue
+gevel_tsquery_no_plain_words(void *arg pg_attribute_unused(), QueryOperand *val,
+							 ExecPhraseData *data pg_attribute_unused())
+{
+	return val->prefix ? TS_YES : TS_NO;
+}
+
 PG_FUNCTION_INFO_V1(gin_count_estimate);
 Datum
 gin_count_estimate(PG_FUNCTION_ARGS)
@@ -874,6 +1019,8 @@ gin_count_estimate(PG_FUNCTION_ARGS)
 	int64			lossy_pages = 0;
 	ScanKeyData		key;
 	TIDBitmap	   *bitmap;
+	int				guc_nestlevel;
+	char			mem[12];
 
 	gevel_open_heap_and_index(indexOid, GIN_AM_OID, &heapRel, &index);
 
@@ -900,6 +1047,14 @@ gin_count_estimate(PG_FUNCTION_ARGS)
 						idxname)));
 	}
 
+	/*
+	 * The count is only exact while the matching rows fit in the bitmaps here
+	 * and in the scan, so allow them the memory for maintenance work.
+	 */
+	guc_nestlevel = NewGUCNestLevel();
+	snprintf(mem, sizeof(mem), "%d", Max(work_mem, maintenance_work_mem));
+	(void) set_config_option("work_mem", mem, PGC_USERSET, PGC_S_SESSION,
+							 GUC_ACTION_SAVE, true, 0, false);
 	bitmap = tbm_create((Size) work_mem * 1024, NULL);
 
 	ScanKeyEntryInitialize(&key, 0, 1, TSearchStrategyNumber, InvalidOid,
@@ -953,16 +1108,19 @@ gin_count_estimate(PG_FUNCTION_ARGS)
 #endif
 	/*
 	 * index_getbitmap() counts a row twice while it is both in the pending list
-	 * and in the tree, but the bitmap has it once.  Where the bitmap only has
-	 * the page, assume as many rows as on the other pages.
+	 * and in the tree, but the bitmap has it once.  Without the help of a plain
+	 * word, prefix searches and negations can give a whole page, which counts
+	 * as one row: assume as many as on the other pages.
 	 */
 	if (lossy_pages == 0)
 		count = exact_tuples;
-	else
+	else if (TS_execute(GETQUERY(PG_GETARG_TSQUERY(1)), NULL, TS_EXEC_PHRASE_NO_POS,
+						gevel_tsquery_no_plain_words))
 		count = Max(count, exact_tuples +
 					(int64) ((double) lossy_pages * exact_tuples / Max(exact_pages, 1)));
 
 	tbm_free(bitmap);
+	AtEOXact_GUC(true, guc_nestlevel);
 
 	index_endscan(scan);
 	gevel_index_close(index);

@@ -74,24 +74,35 @@ typedef struct SpGistPageStat
 	int64		nInnerPlaceholder;
 	int64		nLeafRedirect;
 	int64		nInnerRedirect;
+	int64		nLeafDead;
 } SpGistPageStat;
+
+/* Check that node ends inside its inner tuple */
+static inline void
+gevel_spgist_check_node(Relation index, BlockNumber blkno, SpGistNodeTuple node, char *tupend)
+{
+	if ((char *) node + sizeof(IndexTupleData) > tupend ||
+		(char *) node + IndexTupleSize(node) > tupend)
+		gevel_report_corruption(index, blkno, "corrupted tuple");
+}
 
 static void
 gevel_spgist_compute_stat(Relation index, SpGistPageStat *st)
 {
 	BlockNumber blkno;
-	BlockNumber totalBlocks = RelationGetNumberOfBlocks(index);
 	int			bufferSize = BLCKSZ - MAXALIGN(sizeof(SpGistPageOpaqueData)) - SizeOfPageHeaderData;
 	BufferAccessStrategy strategy;
+	GevelPageMap map;
+	PGAlignedBlock metapage;
 
 	memset(st, 0, sizeof(SpGistPageStat));
 
-	if (totalBlocks <= SPGIST_ROOT_BLKNO)
-		return;
-
+	gevel_page_map_begin(&map, index, sizeof(SpGistPageOpaqueData), (Page) metapage.data);
+	gevel_page_map_link(&map, SPGIST_METAPAGE_BLKNO, SPGIST_ROOT_BLKNO);
+	gevel_page_map_link(&map, SPGIST_METAPAGE_BLKNO, SPGIST_NULL_BLKNO);
 	strategy = GetAccessStrategy(BAS_BULKREAD);
 
-	for (blkno = SPGIST_ROOT_BLKNO; blkno < totalBlocks; blkno++)
+	for (blkno = SPGIST_ROOT_BLKNO; blkno < map.npages; blkno++)
 	{
 		Buffer			buffer;
 		Page			page;
@@ -109,6 +120,8 @@ gevel_spgist_compute_stat(Relation index, SpGistPageStat *st)
 
 		if (PageIsNew(page) || SpGistPageIsDeleted(page))
 		{
+			if (PageIsNew(page))
+				map.flags[blkno] |= GEVEL_PAGE_ZERO;
 			st->deletedPages++;
 			UnlockReleaseBuffer(buffer);
 			continue;
@@ -143,8 +156,11 @@ gevel_spgist_compute_stat(Relation index, SpGistPageStat *st)
 
 		for (i = FirstOffsetNumber; i <= max; i = OffsetNumberNext(i))
 		{
-			SpGistDeadTuple dt = (SpGistDeadTuple) PageGetItem(page, PageGetItemId(page, i));
+			ItemId		iid = PageGetItemId(page, i);
+			SpGistDeadTuple dt = (SpGistDeadTuple) PageGetItem(page, iid);
 
+			if (dt->tupstate == SPGIST_DEAD)
+				st->nLeafDead++;
 			if (dt->tupstate != SPGIST_LIVE)
 				continue;
 
@@ -152,9 +168,19 @@ gevel_spgist_compute_stat(Relation index, SpGistPageStat *st)
 				st->leafTuples++;
 			else
 			{
+				SpGistInnerTuple innerTuple = (SpGistInnerTuple) dt;
+				SpGistNodeTuple node;
+				int			n;
+
 				st->innerTuples++;
-				if (((SpGistInnerTuple) dt)->allTheSame)
+				if (innerTuple->allTheSame)
 					st->nAllTheSame++;
+				SGITITERATE(innerTuple, n, node)
+				{
+					gevel_spgist_check_node(index, blkno, node, (char *) dt + ItemIdGetLength(iid));
+					if (ItemPointerIsValid(&node->t_tid))
+						gevel_page_map_link(&map, blkno, ItemPointerGetBlockNumber(&node->t_tid));
+				}
 			}
 		}
 
@@ -162,8 +188,9 @@ gevel_spgist_compute_stat(Relation index, SpGistPageStat *st)
 	}
 
 	FreeAccessStrategy(strategy);
+	gevel_page_map_end(&map);
 
-	st->totalPages = totalBlocks - 1;	/* discount metapage */
+	st->totalPages = map.npages - 1;	/* discount metapage */
 	{
 		BlockNumber livePages = (st->totalPages > st->deletedPages) ? (st->totalPages - st->deletedPages) : 0;
 		uint64		totalCapacity = (uint64) bufferSize * (uint64) livePages;
@@ -203,7 +230,8 @@ spgist_stat(PG_FUNCTION_ARGS)
 			 "leafPlaceholders:   " INT64_FORMAT "\n"
 			 "innerPlaceholders:  " INT64_FORMAT "\n"
 			 "leafRedirects:      " INT64_FORMAT "\n"
-			 "innerRedirects:     " INT64_FORMAT,
+			 "innerRedirects:     " INT64_FORMAT "\n"
+			 "leafDeadTuples:     " INT64_FORMAT,
 			 st.totalPages, st.deletedPages, st.innerPages, st.leafPages, st.emptyPages,
 			 (double) st.usedSpace / 1024.0,
 			 (double) st.usedInnerSpace / 1024.0,
@@ -212,7 +240,7 @@ spgist_stat(PG_FUNCTION_ARGS)
 			 st.fillRatio,
 			 st.leafTuples, st.innerTuples, st.nAllTheSame,
 			 st.nLeafPlaceholder, st.nInnerPlaceholder,
-			 st.nLeafRedirect, st.nInnerRedirect);
+			 st.nLeafRedirect, st.nInnerRedirect, st.nLeafDead);
 
 	PG_RETURN_TEXT_P(gevel_stringinfo_to_text(&out));
 }
@@ -223,8 +251,8 @@ gevel_spgist_emit_stat_record(ReturnSetInfo *rsinfo,
 							  Relation index, Oid idxOid)
 {
 	SpGistPageStat	st;
-	Datum			values[18];
-	bool			nulls[18];
+	Datum			values[19];
+	bool			nulls[19];
 
 	gevel_spgist_compute_stat(index, &st);
 
@@ -247,6 +275,7 @@ gevel_spgist_emit_stat_record(ReturnSetInfo *rsinfo,
 	values[15] = Int64GetDatum(st.nInnerPlaceholder);
 	values[16] = Int64GetDatum(st.nLeafRedirect);
 	values[17] = Int64GetDatum(st.nInnerRedirect);
+	values[18] = Int64GetDatum(st.nLeafDead);
 
 	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 }
@@ -541,9 +570,7 @@ gevel_spgist_print(PG_FUNCTION_ARGS, bool textarg)
 				ItemPointerData ptr_tid;
 				MemoryContext	tupctx;
 
-				if ((char *) node + sizeof(IndexTupleData) > tupend ||
-					(char *) node + IndexTupleSize(node) > tupend)
-					gevel_report_corruption(index, blkno, "corrupted tuple");
+				gevel_spgist_check_node(index, blkno, node, tupend);
 				if (!ItemPointerIsValid(&node->t_tid))
 					continue;
 

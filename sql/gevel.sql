@@ -412,6 +412,19 @@ SELECT count(*) >= 1 AS brin_scan_after_inspect_ok FROM test_brin_unsumm WHERE i
 COMMIT;
 DROP TABLE test_brin_unsumm;
 
+-- BRIN keeps the summaries of ranges that the table no longer has
+CREATE TABLE test_brin_shrink (id int) WITH (autovacuum_enabled = off);
+CREATE INDEX idx_test_brin_shrink ON test_brin_shrink USING brin (id) WITH (pages_per_range = 1);
+BEGIN;
+INSERT INTO test_brin_shrink SELECT generate_series(1, 500);
+SELECT brin_summarize_new_values('idx_test_brin_shrink');
+ROLLBACK;
+VACUUM test_brin_shrink;
+SELECT pg_relation_size('test_brin_shrink') AS table_size, tuples, unsummarized_ranges
+FROM brin_stat_record('idx_test_brin_shrink');
+SELECT start_block, end_block, "values" FROM brin_print_record('idx_test_brin_shrink');
+DROP TABLE test_brin_shrink;
+
 -- BRIN diverse opclasses: minmax_multi_ops, bloom_ops, range_inclusion_ops, all nulls, has nulls
 CREATE TABLE test_brin_opclasses (
   a int,
@@ -709,14 +722,50 @@ SELECT NOT EXISTS (
        AS same_before_and_after_flush;
 DROP TABLE gin_pend_before, test_gin_pend2;
 
--- gin_count_estimate counts all rows of the pages that a small bitmap keeps as a whole
+-- gin_count_estimate is exact although work_mem is too small for a bitmap of all rows,
+-- also for a word that isn't spread evenly
 CREATE TABLE test_gin_lossy (doc tsvector, pad text) WITH (fillfactor = 10);
-INSERT INTO test_gin_lossy SELECT to_tsvector('simple', 'x' || g), repeat('p', 100) FROM generate_series(1, 6000) g;
+INSERT INTO test_gin_lossy
+SELECT to_tsvector('simple', 'x' || g || CASE WHEN g > 3000 OR g % 5 = 0 THEN ' word' ELSE '' END), repeat('p', 100)
+FROM generate_series(1, 6000) g;
 CREATE INDEX idx_test_gin_lossy ON test_gin_lossy USING gin (doc);
 SET work_mem = '64kB';
-SELECT abs(gin_count_estimate('idx_test_gin_lossy', 'x:*'::tsquery) - 6000) < 300 AS lossy_estimate_ok;
+SELECT gin_count_estimate('idx_test_gin_lossy', 'x:*') = 6000 AS prefix_ok,
+       gin_count_estimate('idx_test_gin_lossy', 'word') = 3600 AS word_ok;
 RESET work_mem;
 DROP TABLE test_gin_lossy;
+
+-- An interrupted flush leaves rows both in the pending list and in the tree: they count
+-- once, also when neither the sort of the list nor the bitmap fits in work_mem
+CREATE FUNCTION test_gin_cmp(text, text) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$
+BEGIN
+  -- 'zz' is compared with 'a' for the second time when 'a' is already in the tree
+  IF $1 = 'zz' AND $1 <> $2 AND nextval('test_gin_cmp_seq') = 2 THEN
+    RAISE EXCEPTION 'flush interrupted';
+  END IF;
+  RETURN bttextcmp($1, $2);
+END $$;
+CREATE SEQUENCE test_gin_cmp_seq;
+CREATE OPERATOR CLASS test_gin_ops FOR TYPE tsvector USING gin AS
+  OPERATOR 1 @@ (tsvector, tsquery),
+  FUNCTION 1 test_gin_cmp(text, text),
+  FUNCTION 2 gin_extract_tsvector(tsvector, internal, internal),
+  FUNCTION 3 gin_extract_tsquery(tsvector, internal, int2, internal, internal, internal, internal),
+  FUNCTION 4 gin_tsquery_consistent(internal, int2, tsvector, int4, internal, internal, internal, internal),
+  STORAGE text;
+CREATE TABLE test_gin_cut (doc tsvector, pad text) WITH (fillfactor = 10, autovacuum_enabled = off);
+CREATE INDEX idx_test_gin_cut ON test_gin_cut USING gin (doc test_gin_ops) WITH (fastupdate = on);
+INSERT INTO test_gin_cut
+SELECT CASE WHEN g = 1500 THEN 'zz' ELSE 'a' END::tsvector, repeat('p', 500) FROM generate_series(1, 1500) g;
+SELECT gin_clean_pending_list('idx_test_gin_cut');
+SET work_mem = '64kB';
+SELECT * FROM gin_stat('idx_test_gin_cut') AS t(word text, nrow int);
+SELECT gin_count_estimate('idx_test_gin_cut', 'a');
+RESET work_mem;
+DROP TABLE test_gin_cut;
+DROP OPERATOR FAMILY test_gin_ops USING gin;
+DROP FUNCTION test_gin_cmp;
+DROP SEQUENCE test_gin_cmp_seq;
 
 -- GiST marks the keys above an empty range; printed keys must still hash like equal
 -- values.  Compressed values stay compressed.
@@ -729,6 +778,17 @@ SELECT bool_and(hash_range(r) = hash_range(r::text::int4range)) AS keys_hash_ok,
        max(length(payload)) = 20000 AND max(pg_column_size(payload)) < 1000 AS still_compressed
 FROM gist_print('idx_test_gist_mark') AS t(level int, valid bool, r int4range, payload text);
 DROP TABLE test_gist_mark;
+
+-- A chain of leaf tuples that VACUUM removed leaves a dead one, because a node points to
+-- it.  Rows of an aborted transaction can be removed at once.
+CREATE TABLE test_spgist_dead (p point) WITH (autovacuum_enabled = off);
+CREATE INDEX idx_test_spgist_dead ON test_spgist_dead USING spgist (p);
+BEGIN;
+INSERT INTO test_spgist_dead SELECT point(g % 40, g / 40) FROM generate_series(1, 1600) g;
+ROLLBACK;
+VACUUM test_spgist_dead;
+SELECT leaf_tuples, leaf_dead_tuples > 0 AS has_dead FROM spgist_stat_record('idx_test_spgist_dead');
+DROP TABLE test_spgist_dead;
 
 -- SP-GiST splits text inside multibyte characters, but must print valid text.  The
 -- nodes of allTheSame tuples have labels, too.

@@ -205,7 +205,8 @@ CREATE FUNCTION spgist_stat_record(
 	OUT leaf_placeholders int8,
 	OUT inner_placeholders int8,
 	OUT leaf_redirects int8,
-	OUT inner_redirects int8
+	OUT inner_redirects int8,
+	OUT leaf_dead_tuples int8
 )
 RETURNS SETOF record
 AS 'MODULE_PATHNAME', 'spgist_stat_record'
@@ -230,7 +231,8 @@ CREATE FUNCTION spgist_stat_record(
 	OUT leaf_placeholders int8,
 	OUT inner_placeholders int8,
 	OUT leaf_redirects int8,
-	OUT inner_redirects int8
+	OUT inner_redirects int8,
+	OUT leaf_dead_tuples int8
 )
 RETURNS SETOF record
 LANGUAGE SQL STRICT VOLATILE PARALLEL RESTRICTED

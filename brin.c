@@ -35,14 +35,32 @@ typedef struct BrinPageStat
 	uint64	usedSpace;
 } BrinPageStat;
 
+/*
+ * *endBlk is where the table or the ranges known to the index end, whichever is
+ * later: a table can shrink, but the summaries of its old ranges stay.
+ */
 static BrinRevmap *
-gevel_brin_revmap_init(Relation index, BlockNumber *pagesPerRange)
+gevel_brin_revmap_init(Relation index, BlockNumber heapNumBlocks,
+					   BlockNumber *pagesPerRange, BlockNumber *endBlk)
 {
 	BrinRevmap *revmap = GEVEL_BRIN_REVMAP_INIT(index, pagesPerRange);
+	PGAlignedBlock copy;
+	BlockNumber lastRevmapPage;
+	BlockNumber blkno;
+	uint64		end;
 
 	/* The loops over the ranges would never end */
 	if (*pagesPerRange == 0)
 		gevel_report_corruption(index, BRIN_METAPAGE_BLKNO, "corrupted page");
+
+	gevel_read_page(index, BRIN_METAPAGE_BLKNO, sizeof(BrinSpecialSpace), NULL, (Page) copy.data);
+	lastRevmapPage = ((BrinMetaPageData *) PageGetContents((Page) copy.data))->lastRevmapPage;
+	/* In a zero page, all ranges would look unsummarized */
+	for (blkno = 1; blkno <= lastRevmapPage; blkno++)
+		gevel_read_page(index, blkno, sizeof(BrinSpecialSpace), NULL, (Page) copy.data);
+
+	end = (uint64) lastRevmapPage * REVMAP_PAGE_MAXITEMS * *pagesPerRange;
+	*endBlk = Max(heapNumBlocks, (BlockNumber) Min(end, MaxBlockNumber));
 	return revmap;
 }
 
@@ -52,7 +70,8 @@ gevel_brin_compute_stat(Relation heapRel, Relation index, BrinPageStat *st)
 	BlockNumber indexNumBlocks = RelationGetNumberOfBlocks(index);
 	BlockNumber blkno;
 	BlockNumber startBlk;
-	BlockNumber heapNumBlocks;
+	BlockNumber heapNumBlocks = RelationGetNumberOfBlocks(heapRel);
+	BlockNumber endBlk;
 	BlockNumber pagesPerRange;
 	BrinRevmap *revmap;
 	Buffer		buf;
@@ -60,10 +79,7 @@ gevel_brin_compute_stat(Relation heapRel, Relation index, BrinPageStat *st)
 
 	memset(st, 0, sizeof(BrinPageStat));
 
-	if (indexNumBlocks == 0)
-		return;
-
-	revmap = gevel_brin_revmap_init(index, &pagesPerRange);
+	revmap = gevel_brin_revmap_init(index, heapNumBlocks, &pagesPerRange, &endBlk);
 	strategy = GetAccessStrategy(BAS_BULKREAD);
 
 	for (blkno = 1; blkno < indexNumBlocks; blkno++)
@@ -78,6 +94,7 @@ gevel_brin_compute_stat(Relation heapRel, Relation index, BrinPageStat *st)
 
 		if (!PageIsNew(idxPage))
 		{
+			gevel_check_page(index, blkno, idxPage, sizeof(BrinSpecialSpace));
 			if (BRIN_IS_REVMAP_PAGE(idxPage))
 				st->numRevmapPages++;
 			else if (BRIN_IS_REGULAR_PAGE(idxPage))
@@ -90,11 +107,10 @@ gevel_brin_compute_stat(Relation heapRel, Relation index, BrinPageStat *st)
 		UnlockReleaseBuffer(idxBuf);
 	}
 
-	heapNumBlocks = RelationGetNumberOfBlocks(heapRel);
 	startBlk = 0;
 	buf = InvalidBuffer;
 
-	for (; startBlk < heapNumBlocks; )
+	for (; startBlk < endBlk; )
 	{
 		BrinTuple  *tup;
 		OffsetNumber off;
@@ -112,10 +128,10 @@ gevel_brin_compute_stat(Relation heapRel, Relation index, BrinPageStat *st)
 			if (BufferIsValid(buf))
 				LockBuffer(buf, BUFFER_LOCK_UNLOCK);
 		}
-		else
+		else if (startBlk < heapNumBlocks)
 			st->numUnsummarizedRanges++;
 
-		if (heapNumBlocks - startBlk <= pagesPerRange)
+		if (endBlk - startBlk <= pagesPerRange)
 			break;
 		startBlk += pagesPerRange;
 	}
@@ -274,6 +290,7 @@ gevel_brin_print_internal(Oid indexOid, ReturnSetInfo *rsinfo, StringInfo text_o
 	Relation		index;
 	Relation		heapRel;
 	BlockNumber		heapBlk;
+	BlockNumber		heapNumBlocks;
 	BlockNumber		numBlocks;
 	BlockNumber		pagesPerRange;
 	BrinRevmap	   *revmap;
@@ -285,15 +302,8 @@ gevel_brin_print_internal(Oid indexOid, ReturnSetInfo *rsinfo, StringInfo text_o
 
 	gevel_open_heap_and_index(indexOid, BRIN_AM_OID, &heapRel, &index);
 
-	numBlocks = RelationGetNumberOfBlocks(heapRel);
-	if (numBlocks == 0 || RelationGetNumberOfBlocks(index) == 0)
-	{
-		gevel_index_close(index);
-		table_close(heapRel, AccessShareLock);
-		return;
-	}
-
-	revmap = gevel_brin_revmap_init(index, &pagesPerRange);
+	heapNumBlocks = RelationGetNumberOfBlocks(heapRel);
+	revmap = gevel_brin_revmap_init(index, heapNumBlocks, &pagesPerRange, &numBlocks);
 	bdesc = brin_build_desc(index);
 	dtup = brin_new_memtuple(bdesc);
 
@@ -324,7 +334,9 @@ gevel_brin_print_internal(Oid indexOid, ReturnSetInfo *rsinfo, StringInfo text_o
 
 	for (heapBlk = 0; heapBlk < numBlocks; )
 	{
-		BlockNumber		rangePages = Min(pagesPerRange, numBlocks - heapBlk);
+		bool			in_heap = heapBlk < heapNumBlocks;
+		BlockNumber		rangePages = Min(pagesPerRange,
+										 (in_heap ? heapNumBlocks : numBlocks) - heapBlk);
 		BlockNumber		endBlk = heapBlk + rangePages - 1;
 		BrinTuple	   *tup;
 		OffsetNumber	off = InvalidOffsetNumber;
@@ -364,7 +376,11 @@ gevel_brin_print_internal(Oid indexOid, ReturnSetInfo *rsinfo, StringInfo text_o
 				gevel_brin_format_values(&vals, bdesc, outfuncs, dtup);
 		}
 
-		if (rsinfo != NULL)
+		if (tup == NULL && !in_heap)
+		{
+			/* Neither a range of the table nor a summary left from one */
+		}
+		else if (rsinfo != NULL)
 		{
 			ItemPointerData tup_tid;
 			Datum			values[8];

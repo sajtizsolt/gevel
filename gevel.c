@@ -16,7 +16,6 @@
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
-#include "utils/syscache.h"
 #include "utils/tuplestore.h"
 
 #include "gevel.h"
@@ -529,6 +528,45 @@ gevel_check_items(Relation index, BlockNumber blkno, Page page)
 	}
 }
 
+/*
+ * gin_statpage and spgist_stat read the pages in physical order, so only the
+ * links to a page tell that it should be there.  Copies the metapage, too.
+ */
+void
+gevel_page_map_begin(GevelPageMap *map, Relation index, Size special_size, Page metapage)
+{
+	map->index = index;
+	map->special_size = special_size;
+	map->npages = RelationGetNumberOfBlocks(index);
+	map->flags = (uint8 *) MemoryContextAllocExtended(CurrentMemoryContext, map->npages,
+													  MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
+	gevel_read_page(index, 0, special_size, NULL, metapage);
+}
+
+/* There is a link to target on page blkno */
+void
+gevel_page_map_link(GevelPageMap *map, BlockNumber blkno, BlockNumber target)
+{
+	if (target < map->npages)
+		map->flags[target] |= GEVEL_PAGE_LINKED;
+	else if (target >= RelationGetNumberOfBlocks(map->index))
+		gevel_report_corruption(map->index, blkno, "a link to a nonexistent page");
+}
+
+/* A crash can leave zero pages behind, but no links to them */
+void
+gevel_page_map_end(GevelPageMap *map)
+{
+	PGAlignedBlock copy;
+	BlockNumber blkno;
+
+	/* A page can have been initialized and linked after we read it: look again */
+	for (blkno = 0; blkno < map->npages; blkno++)
+		if (map->flags[blkno] == (GEVEL_PAGE_ZERO | GEVEL_PAGE_LINKED))
+			gevel_read_page(map->index, blkno, map->special_size, NULL, (Page) copy.data);
+	pfree(map->flags);
+}
+
 static void
 gevel_require_superuser(void)
 {
@@ -541,15 +579,9 @@ gevel_require_superuser(void)
 Oid
 gevel_resolve_index_oid(PG_FUNCTION_ARGS)
 {
-	Oid			relOid = PG_GETARG_OID(0);
-
 	gevel_require_superuser();
 
-	if (!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(relOid)))
-		ereport(ERROR,
-				(errcode(ERRCODE_UNDEFINED_TABLE),
-				 errmsg("relation with OID %u does not exist", relOid)));
-	return relOid;
+	return PG_GETARG_OID(0);
 }
 
 /* For the text overloads that cannot be SQL wrappers; resolves like text::regclass */
@@ -559,6 +591,19 @@ gevel_resolve_index_name(PG_FUNCTION_ARGS)
 	gevel_require_superuser();
 
 	return DatumGetObjectId(DirectFunctionCall1(text_regclass, PG_GETARG_DATUM(0)));
+}
+
+/* Lock and open a relation, which may be dropped while we wait for the lock */
+static Relation
+gevel_relation_open(Oid relOid)
+{
+	Relation	rel = try_relation_open(relOid, AccessShareLock);
+
+	if (rel == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_TABLE),
+				 errmsg("relation with OID %u does not exist", relOid)));
+	return rel;
 }
 
 static Relation
@@ -614,8 +659,7 @@ gevel_validate_index(Relation rel, Relation heapRel, Oid expectedAmOid, bool all
 Relation
 gevel_index_open(Oid relOid, Oid expectedAmOid)
 {
-	return gevel_validate_index(index_open(relOid, AccessShareLock),
-								NULL, expectedAmOid, false);
+	return gevel_validate_index(gevel_relation_open(relOid), NULL, expectedAmOid, false);
 }
 
 static List *
@@ -626,8 +670,7 @@ gevel_resolve_target_indexes(Oid rootOid, Oid expectedAmOid, bool keep_child_loc
 	List	   *inh;
 	ListCell   *lc;
 
-	rel = gevel_validate_index(relation_open(rootOid, AccessShareLock),
-							   NULL, expectedAmOid, true);
+	rel = gevel_validate_index(gevel_relation_open(rootOid), NULL, expectedAmOid, true);
 
 	if (rel->rd_rel->relkind == RELKIND_INDEX)
 	{
@@ -661,38 +704,15 @@ void
 gevel_open_heap_and_index(Oid indexOid, Oid expectedAmOid,
 						  Relation *heapRelOut, Relation *indexRelOut)
 {
-	Oid			heapOid;
-	Relation	heapRel;
-	Relation	idxRel;
+	Oid			heapOid = IndexGetRelation(indexOid, true);
 
-	if (get_rel_relkind(indexOid) == RELKIND_PARTITIONED_INDEX)
-	{
-		char *relname = get_rel_name(indexOid);
-
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is a partitioned index; inspect individual partition indexes instead",
-						relname ? relname : "unknown")));
-	}
-
-	heapOid = IndexGetRelation(indexOid, true);
-	if (!OidIsValid(heapOid))
-	{
-		char *relname = get_rel_name(indexOid);
-
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is not an index",
-						relname ? relname : "unknown")));
-	}
-
-	/* Strict lock hierarchy: table first, then index */
-	heapRel = table_open(heapOid, AccessShareLock);
-	idxRel = gevel_validate_index(index_open(indexOid, AccessShareLock),
-								  heapRel, expectedAmOid, false);
-
-	*heapRelOut = heapRel;
-	*indexRelOut = idxRel;
+	/*
+	 * Strict lock hierarchy: table first, then index.  If indexOid is not an
+	 * index, it has no table, and gevel_validate_index() reports that.
+	 */
+	*heapRelOut = gevel_relation_open(OidIsValid(heapOid) ? heapOid : indexOid);
+	*indexRelOut = gevel_validate_index(gevel_relation_open(indexOid), *heapRelOut,
+										expectedAmOid, false);
 }
 
 Datum
@@ -726,11 +746,7 @@ gevel_stat_record_common(PG_FUNCTION_ARGS, Oid amOid, bool needHeap,
 		Relation	index;
 
 		if (needHeap)
-		{
-			if (!OidIsValid(IndexGetRelation(idxOid, true)))
-				continue;
 			gevel_open_heap_and_index(idxOid, amOid, &heapRel, &index);
-		}
 		else
 			index = gevel_validate_index(index_open(idxOid, NoLock),
 										 NULL, amOid, false);
