@@ -277,15 +277,15 @@ BEGIN
 EXCEPTION WHEN OTHERS THEN
   RAISE NOTICE 'Handled unprivileged SQL error: %', SQLERRM;
 END $$;
-GRANT EXECUTE ON FUNCTION btree_stat(text) TO gevel_unpriv;
+GRANT EXECUTE ON FUNCTION btree_stat(regclass) TO gevel_unpriv;
 DO $$
 BEGIN
   SET LOCAL ROLE gevel_unpriv;
-  PERFORM btree_stat('idx_test_btree');
+  PERFORM btree_stat('idx_test_btree'::regclass);
 EXCEPTION WHEN OTHERS THEN
   RAISE NOTICE 'Handled unprivileged C error: %', SQLERRM;
 END $$;
-REVOKE ALL ON FUNCTION btree_stat(text) FROM gevel_unpriv;
+REVOKE ALL ON FUNCTION btree_stat(regclass) FROM gevel_unpriv;
 DROP ROLE gevel_unpriv;
 
 -- Covering GiST index with non-key INCLUDE column
