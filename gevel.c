@@ -2,15 +2,18 @@
 
 #include "access/relation.h"
 #include "access/table.h"
+#include "access/xlog.h"
 #include "catalog/index.h"
+#include "catalog/pg_am.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_type.h"
 #include "commands/defrem.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
+#include "parser/parse_coerce.h"
 #include "storage/lmgr.h"
 #include "utils/builtins.h"
-#include "utils/datum.h"
+#include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/syscache.h"
@@ -65,52 +68,108 @@ gevel_visited_free(gevel_visited_hash *set)
 	gevel_vset_destroy(set);
 }
 
-Datum
-gevel_copy_datum(Datum val, bool typbyval, int16 typlen)
+/* Bytes taken by the value at ptr, or 0 if it can't be an index value ending before end */
+Size
+gevel_value_size(const char *ptr, const char *end, int16 typlen)
 {
-	if (typbyval)
-		return val;
-	if (typlen == -1)
-		return PointerGetDatum(PG_DETOAST_DATUM_COPY(val));
-	return datumCopy(val, typbyval, typlen);
+	Size		avail;
+	Size		size;
+
+	if (ptr >= end)
+		return 0;
+	avail = end - ptr;
+
+	if (typlen > 0)
+		size = typlen;
+	else if (typlen == -2)
+		size = strnlen(ptr, avail) + 1;
+	else if (VARATT_IS_EXTERNAL(ptr))
+		return 0;
+	else if (VARATT_IS_1B(ptr))
+		size = VARSIZE_1B(ptr);
+	else if (avail < VARHDRSZ || (size = VARSIZE_4B(ptr)) < VARHDRSZ)
+		return 0;
+
+	return size <= avail ? size : 0;
 }
 
+/*
+ * index_deform_tuple() for a tuple that may be damaged: returns false instead
+ * of reading past end, and doesn't cache attribute offsets in the relcache,
+ * where a wrong one would make a later REINDEX build a wrong index.  The
+ * values point into the tuple.
+ */
+bool
+gevel_deform(TupleDesc tupdesc, int natts, const char *tp, const char *end,
+			 const uint8 *bp, Datum *values, bool *isnull)
+{
+	Size		off = 0;
+	int			i;
+
+	for (i = 0; i < natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+		Size		size;
+
+		isnull[i] = (bp != NULL && att_isnull(i, bp));
+		if (isnull[i])
+			continue;
+
+		if (tp + off >= end)
+			return false;
+		off = att_align_pointer(off, att->attalign, att->attlen, tp + off);
+		size = gevel_value_size(tp + off, end, att->attlen);
+		if (size == 0)
+			return false;
+		values[i] = fetchatt(att, tp + off);
+		off += size;
+	}
+	return true;
+}
+
+/* The first natts attributes of itup */
 void
-gevel_extract_index_attrs(Relation index, TupleDesc outTupdesc,
-						  IndexTuple ituple, int max_natts,
-						  bool force_null, Datum *dvalues, bool *nulls)
+gevel_deform_index_tuple(Relation index, BlockNumber blkno, IndexTuple itup,
+						 int natts, Datum *values, bool *isnull)
+{
+	char	   *tup = (char *) itup;
+	bool		varwidth = false;
+	int			i;
+
+	if (natts > index->rd_att->natts ||
+		!gevel_deform(index->rd_att, natts, tup + IndexInfoFindDataOffset(itup->t_info),
+					  tup + IndexTupleSize(itup),
+					  IndexTupleHasNulls(itup) ? (uint8 *) (tup + sizeof(IndexTupleData)) : NULL,
+					  values, isnull))
+		gevel_report_corruption(index, blkno, "corrupted tuple");
+
+	/* index_getattr() misreads a tuple that doesn't admit to its variable-width values */
+	for (i = 0; i < natts; i++)
+		varwidth |= !isnull[i] && INDEX_GET_ATTR(index, i)->attlen < 0;
+	if (varwidth && !IndexTupleHasVarwidths(itup))
+		gevel_report_corruption(index, blkno, "corrupted tuple");
+}
+
+/* The columns of itup for printing; those after the first max_natts are NULL */
+void
+gevel_extract_index_attrs(Relation index, TupleDesc outTupdesc, BlockNumber blkno,
+						  IndexTuple ituple, int max_natts, Datum *dvalues, bool *nulls)
 {
 	int			idx_natts = index->rd_att->natts;
 	int			i;
 
+	memset(nulls, true, idx_natts * sizeof(bool));
+	gevel_deform_index_tuple(index, blkno, ituple, max_natts, dvalues, nulls);
+
 	for (i = 0; i < idx_natts; i++)
 	{
-		bool	isnull = true;
-		Datum	val = (Datum) 0;
-
-		if (!force_null && (i + 1 <= max_natts))
-			val = index_getattr(ituple, i + 1, index->rd_att, &isnull);
-
-		if (isnull)
+		if (!nulls[i] && INDEX_GET_ATTR(index, i)->atttypid == CSTRINGOID &&
+			TupleDescAttr(outTupdesc, i + 2)->atttypid == NAMEOID)
 		{
-			dvalues[i] = (Datum) 0;
-			nulls[i] = true;
-		}
-		else
-		{
-			Form_pg_attribute att = INDEX_GET_ATTR(index, i);
-			Form_pg_attribute out_att = TupleDescAttr(outTupdesc, i + 2);
+			Name		name = (Name) palloc0(NAMEDATALEN);
 
-			if (att->atttypid == CSTRINGOID && out_att->atttypid == NAMEOID)
-			{
-				Name		name = (Name) palloc0(NAMEDATALEN);
-
-				namestrcpy(name, DatumGetCString(val));
-				dvalues[i] = NameGetDatum(name);
-			}
-			else
-				dvalues[i] = gevel_copy_datum(val, att->attbyval, att->attlen);
-			nulls[i] = false;
+			namestrcpy(name, DatumGetCString(dvalues[i]));
+			dvalues[i] = NameGetDatum(name);
 		}
 	}
 }
@@ -141,12 +200,19 @@ gevel_get_materialized_rsinfo(PG_FUNCTION_ARGS)
 	return rsinfo;
 }
 
+/*
+ * Returns NULL if the caller's column definition list doesn't match tupdesc.
+ * The caller should then return at once: the executor reports the mismatch,
+ * but only when the function is done.
+ */
 Tuplestorestate *
 gevel_init_materialized_srf(ReturnSetInfo *rsinfo, TupleDesc tupdesc)
 {
 	MemoryContext	per_query_ctx = rsinfo->econtext->ecxt_per_query_memory;
 	MemoryContext	oldcontext;
 	Tuplestorestate *tupstore;
+	TupleDesc		expected = rsinfo->expectedDesc;
+	int				i;
 
 	oldcontext = MemoryContextSwitchTo(per_query_ctx);
 
@@ -162,6 +228,16 @@ gevel_init_materialized_srf(ReturnSetInfo *rsinfo, TupleDesc tupdesc)
 	rsinfo->setDesc = tupdesc;
 
 	MemoryContextSwitchTo(oldcontext);
+
+	if (expected != NULL)
+	{
+		if (expected->natts != tupdesc->natts)
+			return NULL;
+		for (i = 0; i < tupdesc->natts; i++)
+			if (!IsBinaryCoercible(TupleDescAttr(tupdesc, i)->atttypid,
+								   TupleDescAttr(expected, i)->atttypid))
+				return NULL;
+	}
 	return tupstore;
 }
 
@@ -304,6 +380,29 @@ gevel_resolve_index_col_type(Relation index, int colno, Oid storedType, List **e
 	return storedType;
 }
 
+/*
+ * Loading the expressions of an index evaluates constant parts of them.  Do
+ * that as the index owner, like amcheck, not as the superuser calling gevel.
+ */
+void
+gevel_switch_to_owner(Relation index, GevelSavedUser *saved)
+{
+	GetUserIdAndSecContext(&saved->userid, &saved->sec_context);
+	SetUserIdAndSecContext(index->rd_rel->relowner,
+						   saved->sec_context | SECURITY_RESTRICTED_OPERATION);
+	saved->nestlevel = NewGUCNestLevel();
+#if PG_VERSION_NUM >= 170000
+	RestrictSearchPath();
+#endif
+}
+
+void
+gevel_restore_user(const GevelSavedUser *saved)
+{
+	AtEOXact_GUC(false, saved->nestlevel);
+	SetUserIdAndSecContext(saved->userid, saved->sec_context);
+}
+
 static TupleDesc
 gevel_build_tree_print_tupdesc(Relation index, ReturnSetInfo *rsinfo, bool *include_tids_out)
 {
@@ -316,12 +415,14 @@ gevel_build_tree_print_tupdesc(Relation index, ReturnSetInfo *rsinfo, bool *incl
 	int				i;
 	Oid				resolved_types[INDEX_MAX_KEYS];
 	List		   *exprs = NIL;
+	GevelSavedUser	saved;
 
 	if (rsinfo->expectedDesc != NULL &&
 		rsinfo->expectedDesc->natts == idx_natts + 4)
 		include_tids = true;
 
 	/* Resolve pseudo-types before switching to per_query_ctx */
+	gevel_switch_to_owner(index, &saved);
 	for (i = 0; i < idx_natts; i++)
 	{
 		Form_pg_attribute attr = INDEX_GET_ATTR(index, i);
@@ -331,6 +432,7 @@ gevel_build_tree_print_tupdesc(Relation index, ReturnSetInfo *rsinfo, bool *incl
 		else
 			resolved_types[i] = attr->atttypid;
 	}
+	gevel_restore_user(&saved);
 	if (exprs != NIL)
 		list_free(exprs);
 
@@ -372,6 +474,59 @@ gevel_read_lock_buffer(Relation rel, BlockNumber blkno, BufferAccessStrategy str
 
 	LockBuffer(buf, BUFFER_LOCK_SHARE);
 	return buf;
+}
+
+/* The same checks as in gistcheckpage() and _bt_checkpage() */
+void
+gevel_check_page(Relation index, BlockNumber blkno, Page page, Size special_size)
+{
+	if (PageIsNew(page))
+		gevel_report_corruption(index, blkno, "unexpected zero page");
+	if (PageGetSpecialSize(page) != MAXALIGN(special_size))
+		gevel_report_corruption(index, blkno, "corrupted page");
+}
+
+/* Copy a page that a link leads to, so it must be there and initialized */
+void
+gevel_read_page(Relation index, BlockNumber blkno, Size special_size,
+				BufferAccessStrategy strategy, Page copy)
+{
+	Buffer		buf;
+
+	/* Reading P_NEW would extend the index */
+	if (!BlockNumberIsValid(blkno))
+		gevel_report_corruption(index, blkno, "a link to a nonexistent page");
+
+	buf = gevel_read_lock_buffer(index, blkno, strategy);
+	memcpy(copy, BufferGetPage(buf), BLCKSZ);
+	UnlockReleaseBuffer(buf);
+	gevel_check_page(index, blkno, copy, special_size);
+}
+
+/* Check that all items are inside the page, so that their tuples can be read */
+void
+gevel_check_items(Relation index, BlockNumber blkno, Page page)
+{
+	OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+	OffsetNumber off;
+
+	for (off = FirstOffsetNumber; off <= maxoff; off = OffsetNumberNext(off))
+	{
+		ItemId		iid = PageGetItemId(page, off);
+		Size		len = ItemIdGetLength(iid);
+		Size		tupsize;
+
+		if (ItemIdGetOffset(iid) < SizeOfPageHeaderData || len < sizeof(IndexTupleData) ||
+			ItemIdGetOffset(iid) + len > ((PageHeader) page)->pd_special)
+			gevel_report_corruption(index, blkno, "corrupted line pointer");
+
+		/* SP-GiST has its own tuple format */
+		if (index->rd_rel->relam == SPGIST_AM_OID)
+			continue;
+		tupsize = IndexTupleSize((IndexTuple) PageGetItem(page, iid));
+		if (tupsize < sizeof(IndexTupleData) || tupsize > len)
+			gevel_report_corruption(index, blkno, "corrupted tuple");
+	}
 }
 
 static void
@@ -436,6 +591,22 @@ gevel_validate_index(Relation rel, Relation heapRel, Oid expectedAmOid, bool all
 				 errmsg("\"%s\" is not a %s index",
 						relname, get_am_name(expectedAmOid))));
 	}
+
+	/*
+	 * B-Tree and sorted GiST builds write around shared buffers.  Reading an
+	 * index that CREATE INDEX or REINDEX CONCURRENTLY is still building would
+	 * leave a stale page there, which makes the finished index unusable.
+	 */
+	if (!rel->rd_index->indisready)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("index \"%s\" is not ready", RelationGetRelationName(rel)),
+				 errdetail("It is still being built, or its build failed.")));
+
+	if (rel->rd_rel->relpersistence == RELPERSISTENCE_UNLOGGED && RecoveryInProgress())
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot access temporary or unlogged relations during recovery")));
 
 	return rel;
 }
@@ -534,6 +705,18 @@ gevel_stat_record_common(PG_FUNCTION_ARGS, Oid amOid, bool needHeap,
 	ListCell	   *lc;
 
 	InitMaterializedSRF(fcinfo, 0);
+
+	/* Lock the tables before their indexes, as TRUNCATE and DROP do */
+	if (get_rel_relkind(rootOid) == RELKIND_PARTITIONED_INDEX)
+	{
+		Oid			heapOid = IndexGetRelation(rootOid, true);
+
+		if (OidIsValid(heapOid))
+		{
+			LockRelationOid(heapOid, AccessShareLock);
+			find_all_inheritors(heapOid, AccessShareLock, NULL);
+		}
+	}
 	indexes = gevel_resolve_target_indexes(rootOid, amOid, !needHeap);
 
 	foreach(lc, indexes)
@@ -576,7 +759,7 @@ gevel_tree_print_begin(PG_FUNCTION_ARGS, Oid amOid, bool textarg, GevelTreePrint
 	ctx->tupdesc = gevel_build_tree_print_tupdesc(ctx->index, rsinfo, &ctx->include_tids);
 	ctx->tupstore = gevel_init_materialized_srf(rsinfo, ctx->tupdesc);
 
-	if (RelationGetNumberOfBlocks(ctx->index) == 0)
+	if (ctx->tupstore == NULL)
 	{
 		gevel_index_close(ctx->index);
 		return false;

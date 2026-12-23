@@ -38,8 +38,22 @@ typedef struct
 	MemoryContext			tmpctx;
 } GevelTreePrintCtx;
 
+typedef struct
+{
+	Oid		userid;
+	int		sec_context;
+	int		nestlevel;
+} GevelSavedUser;
+
 typedef void (*GevelStatRecordEmitFn)(ReturnSetInfo *rsinfo, Relation heapRel,
 									  Relation index, Oid idxOid);
+
+#define gevel_report_corruption(index, blkno, what) \
+	ereport(ERROR, \
+			(errcode(ERRCODE_INDEX_CORRUPTED), \
+			 errmsg("index \"%s\" contains %s at block %u", \
+					RelationGetRelationName(index), (what), (blkno)), \
+			 errhint("Please REINDEX it.")))
 
 static inline uint32
 gevel_hash_u64(uint64 k)
@@ -52,32 +66,32 @@ gevel_hash_u64(uint64 k)
 	return (uint32) k;
 }
 
-static inline bool
-gevel_blkno_in_range(Relation rel, BlockNumber blk, BlockNumber *totalBlocks)
-{
-	if (!BlockNumberIsValid(blk))
-		return false;
-	if (blk >= *totalBlocks)
-		*totalBlocks = RelationGetNumberOfBlocks(rel);
-	return blk < *totalBlocks;
-}
-
 #define gevel_index_close(r)	index_close((r), AccessShareLock)
 
 extern gevel_visited_hash *gevel_visited_init(uint32 nelems);
 extern bool gevel_visited_mark(gevel_visited_hash *set, uint64 key);
 extern void gevel_visited_free(gevel_visited_hash *set);
-extern Datum gevel_copy_datum(Datum val, bool typbyval, int16 typlen);
+extern Size gevel_value_size(const char *ptr, const char *end, int16 typlen);
+extern bool gevel_deform(TupleDesc tupdesc, int natts, const char *tp, const char *end,
+						 const uint8 *bp, Datum *values, bool *isnull);
+extern void gevel_deform_index_tuple(Relation index, BlockNumber blkno, IndexTuple itup,
+									 int natts, Datum *values, bool *isnull);
 extern void gevel_extract_index_attrs(Relation index, TupleDesc outTupdesc,
-									  IndexTuple ituple, int max_natts,
-									  bool force_null, Datum *dvalues, bool *nulls);
+									  BlockNumber blkno, IndexTuple ituple,
+									  int max_natts, Datum *dvalues, bool *nulls);
 extern text *gevel_stringinfo_to_text(StringInfo buf);
 extern ReturnSetInfo *gevel_get_materialized_rsinfo(PG_FUNCTION_ARGS);
 extern Tuplestorestate *gevel_init_materialized_srf(ReturnSetInfo *rsinfo, TupleDesc tupdesc);
 extern text *gevel_format_idx_stat(const IdxStat *info);
 extern void gevel_put_idx_stat_record(ReturnSetInfo *rsinfo, Oid idxOid, const IdxStat *info);
 extern Oid	gevel_resolve_index_col_type(Relation index, int colno, Oid storedType, List **exprs);
+extern void gevel_switch_to_owner(Relation index, GevelSavedUser *saved);
+extern void gevel_restore_user(const GevelSavedUser *saved);
 extern Buffer gevel_read_lock_buffer(Relation rel, BlockNumber blkno, BufferAccessStrategy strategy);
+extern void gevel_check_page(Relation index, BlockNumber blkno, Page page, Size special_size);
+extern void gevel_read_page(Relation index, BlockNumber blkno, Size special_size,
+							BufferAccessStrategy strategy, Page copy);
+extern void gevel_check_items(Relation index, BlockNumber blkno, Page page);
 extern Oid	gevel_resolve_index_oid(PG_FUNCTION_ARGS);
 extern Oid	gevel_resolve_index_name(PG_FUNCTION_ARGS);
 extern Relation gevel_index_open(Oid relOid, Oid expectedAmOid);

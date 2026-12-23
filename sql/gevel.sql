@@ -3,6 +3,7 @@
 -- ================================================================
 
 SET extra_float_digits = 0;
+SET synchronous_commit = on;   -- LP_DEAD marking needs flushed commits
 
 CREATE EXTENSION gevel;
 
@@ -343,6 +344,13 @@ INSERT INTO test_part VALUES (110), (120);
 SELECT relid::text, levels, pages, leaf_pages, tuples, leaf_tuples
 FROM btree_stat_record('idx_test_part'::regclass)
 ORDER BY relid::text;
+-- The tables are locked before their indexes, or this could deadlock with TRUNCATE
+BEGIN;
+SELECT count(*) FROM btree_stat_record('idx_test_part'::regclass);
+SELECT relation::regclass, mode FROM pg_locks
+WHERE pid = pg_backend_pid() AND relation::regclass::text LIKE 'test_part%'
+ORDER BY relation::regclass::text;
+COMMIT;
 
 -- Optional trailing (tid, target_tid) columns in gist_print and btree_print
 SELECT level, valid, b, tid, target_tid
@@ -362,6 +370,9 @@ SELECT count(*) = 20 AS dedup_expanded_rows,
 FROM btree_print('idx_test_btree_dedup'::regclass) AS t(level int, valid bool, k int, tid tid, target_tid tid);
 SELECT leaf_tuples = 20 AS dedup_stat_leaf_tuples
 FROM btree_stat_record('idx_test_btree_dedup'::regclass);
+-- An index whose concurrent build failed or still runs must not be read
+CREATE UNIQUE INDEX CONCURRENTLY idx_test_btree_unready ON test_btree_dedup (k);
+SELECT btree_stat('idx_test_btree_unready'::regclass);
 DROP TABLE test_btree_dedup;
 
 -- SP-GiST covering index with INCLUDE column
@@ -697,6 +708,60 @@ SELECT NOT EXISTS (
          + (SELECT count(*) FROM gin_stat('idx_test_gin_pend2', 1) AS t(v int, nrow int))
        AS same_before_and_after_flush;
 DROP TABLE gin_pend_before, test_gin_pend2;
+
+-- gin_count_estimate counts all rows of the pages that a small bitmap keeps as a whole
+CREATE TABLE test_gin_lossy (doc tsvector, pad text) WITH (fillfactor = 10);
+INSERT INTO test_gin_lossy SELECT to_tsvector('simple', 'x' || g), repeat('p', 100) FROM generate_series(1, 6000) g;
+CREATE INDEX idx_test_gin_lossy ON test_gin_lossy USING gin (doc);
+SET work_mem = '64kB';
+SELECT abs(gin_count_estimate('idx_test_gin_lossy', 'x:*'::tsquery) - 6000) < 300 AS lossy_estimate_ok;
+RESET work_mem;
+DROP TABLE test_gin_lossy;
+
+-- GiST marks the keys above an empty range; printed keys must still hash like equal
+-- values.  Compressed values stay compressed.
+CREATE TABLE test_gist_mark (mr int4multirange, payload text);
+ALTER TABLE test_gist_mark ALTER payload SET STORAGE MAIN;
+INSERT INTO test_gist_mark SELECT int4multirange(int4range(g, g + 10)) FROM generate_series(1, 2000) g;
+CREATE INDEX idx_test_gist_mark ON test_gist_mark USING gist (mr) INCLUDE (payload);
+INSERT INTO test_gist_mark VALUES ('{}', repeat('x', 20000));
+SELECT bool_and(hash_range(r) = hash_range(r::text::int4range)) AS keys_hash_ok,
+       max(length(payload)) = 20000 AND max(pg_column_size(payload)) < 1000 AS still_compressed
+FROM gist_print('idx_test_gist_mark') AS t(level int, valid bool, r int4range, payload text);
+DROP TABLE test_gist_mark;
+
+-- SP-GiST splits text inside multibyte characters, but must print valid text.  The
+-- nodes of allTheSame tuples have labels, too.
+CREATE TABLE test_spgist_split AS
+  SELECT CASE WHEN g <= 400 THEN 'same' ELSE 'ab' || chr(224 + g % 20) || g END AS t FROM generate_series(1, 900) g;
+CREATE INDEX idx_test_spgist_split ON test_spgist_split USING spgist (t);
+SELECT count(upper(prefix)) > 0 AS prefixes_valid,
+       bool_and(label IS NOT NULL) FILTER (WHERE allthesame) AS labels_shown
+FROM spgist_print('idx_test_spgist_split')
+  AS t(tid tid, allthesame bool, node int, level int, tid_pointer tid, prefix text, label int2, leaf text)
+WHERE tid_pointer IS NOT NULL;
+DROP TABLE test_spgist_split;
+
+-- The functions in index expressions run as the index owner, not as the caller
+CREATE ROLE gevel_owner;
+CREATE FUNCTION test_owner_only(int) RETURNS int4range IMMUTABLE LANGUAGE plpgsql AS $$
+BEGIN
+  IF current_user <> 'gevel_owner' THEN
+    RAISE EXCEPTION 'index expression evaluated as another user';
+  END IF;
+  RETURN '(,)';
+END $$;
+CREATE TABLE test_owner (r int4range);
+INSERT INTO test_owner VALUES ('[1,3)');
+ALTER TABLE test_owner OWNER TO gevel_owner;
+CREATE INDEX idx_test_owner_gist ON test_owner USING gist (int4multirange(r * test_owner_only(1)) multirange_ops);
+CREATE INDEX idx_test_owner_spgist ON test_owner USING spgist ((r * test_owner_only(1)));
+SELECT r FROM gist_print('idx_test_owner_gist') AS t(level int, valid bool, r int4range);
+SELECT leaf FROM spgist_print('idx_test_owner_spgist')
+  AS t(tid tid, allthesame bool, node int, level int, tid_pointer tid, prefix int4range, label int, leaf int4range);
+DROP TABLE test_owner;
+DROP FUNCTION test_owner_only;
+DROP ROLE gevel_owner;
 
 -- Deep B-Tree: the shared walker reaches every page once, in DFS order
 CREATE TABLE test_btree_deep (k text);

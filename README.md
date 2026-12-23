@@ -8,11 +8,14 @@ This is a fork of the [original](http://www.sigaev.ru/git/gitweb.cgi?p=gevel.git
 
 Only the currently maintained PostgreSQL versions (**15, 16, 17, 18, and 19**) are supported, with a focus on the latest release (**19**).
 
+Use an up-to-date minor release: before 15.20, 16.16, 17.12 and 18.7, a PostgreSQL bug can crash the server when one `SELECT` list prints several indexes with different key types.
+
 ## Quick Start (Docker)
 
 ```bash
 docker build -t gevel .
 docker run --name gevel-test -e POSTGRES_PASSWORD=postgres -p 5432:5432 -d gevel
+until docker exec gevel-test pg_isready -h localhost; do sleep 1; done
 docker exec -it gevel-test psql -U postgres -c "CREATE EXTENSION gevel;"
 docker exec -it gevel-test psql -U postgres
 ```
@@ -55,6 +58,8 @@ Each `*_stat` / `gin_statpage` function also has a structured tabular `*_stat_re
 
 Note that `gist_stat`/`gist_stat_record` and `btree_stat`/`btree_stat_record` report live reachable tree pages (excluding `VACUUM`-deleted pages awaiting reuse; compare with `pg_relation_size()`), and `gist_print` resolves polymorphic `multirange_ops` keys to their concrete range type.
 
+An index that is still being built is refused, since reading it could break it. A damaged page raises an error, as it does in an index scan.
+
 ### GiST
 ```sql
 SELECT gist_stat('my_gist_idx'::regclass);
@@ -65,7 +70,14 @@ SELECT * FROM gist_print('my_gist_idx'::regclass) AS t(level int, valid bool, bo
 SELECT * FROM gist_print('my_gist_idx'::regclass) AS t(level int, valid bool, box box, tid tid, target_tid tid);
 ```
 
-For `inet_ops`, internal keys show the smallest network containing their subtree (`NULL` if it mixes IPv4 and IPv6).
+For `inet_ops`, internal keys show the smallest network containing their subtree (`NULL` if it mixes IPv4 and IPv6). For intarray's `gist__int_ops`, internal keys with many elements show the bounds of ranges.
+
+The keys of `btree_gist`, `pg_trgm`, `hstore` and `ltree` have no text form, so selecting them fails. Leave them out of the `SELECT` list:
+
+```sql
+SELECT level, valid, target_tid
+FROM gist_print('my_btree_gist_idx'::regclass) AS t(level int, valid bool, key gbtreekey8, tid tid, target_tid tid);
+```
 
 ### B-Tree
 ```sql
@@ -85,7 +97,7 @@ SELECT * FROM gin_stat('my_gin_idx'::regclass) AS t(value text, nrow int);
 SELECT gin_count_estimate('my_gin_idx'::regclass, to_tsquery('english', 'query'));
 ```
 
-`gin_stat` includes entries still in the pending list (`fastupdate = on`).
+`gin_stat` includes entries still in the pending list (`fastupdate = on`). It reads the first column; for others, pass the column number, starting from 0: `gin_stat('my_gin_idx'::regclass, 1)`.
 
 ### SP-GiST
 ```sql
@@ -97,6 +109,8 @@ SELECT * FROM spgist_print('my_spgist_idx'::regclass)
 SELECT * FROM spgist_print('my_spgist_inc_idx'::regclass)
   AS t(tid tid, allthesame bool, node int, level int, tid_pointer tid, prefix point, label int, leaf point, payload text);
 ```
+
+Text prefixes and leaves can start or end inside a multibyte character; its bytes are shown as `\xHH`.
 
 ### BRIN
 ```sql

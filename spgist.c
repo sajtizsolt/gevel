@@ -3,7 +3,9 @@
 #include "access/spgist_private.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_type.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
+#include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/tuplestore.h"
@@ -112,6 +114,8 @@ gevel_spgist_compute_stat(Relation index, SpGistPageStat *st)
 			continue;
 		}
 
+		gevel_check_page(index, blkno, page, sizeof(SpGistPageOpaqueData));
+		gevel_check_items(index, blkno, page);
 		isLeaf = SpGistPageIsLeaf(page);
 		opaque = SpGistPageGetOpaque(page);
 		max = PageGetMaxOffsetNumber(page);
@@ -139,13 +143,8 @@ gevel_spgist_compute_stat(Relation index, SpGistPageStat *st)
 
 		for (i = FirstOffsetNumber; i <= max; i = OffsetNumberNext(i))
 		{
-			ItemId			iid = PageGetItemId(page, i);
-			SpGistDeadTuple dt;
+			SpGistDeadTuple dt = (SpGistDeadTuple) PageGetItem(page, PageGetItemId(page, i));
 
-			if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
-				continue;
-
-			dt = (SpGistDeadTuple) PageGetItem(page, iid);
 			if (dt->tupstate != SPGIST_LIVE)
 				continue;
 
@@ -290,17 +289,45 @@ gevel_spgist_resolve_type(Relation index, SpGistTypeDesc *typedesc)
 	return typedesc->type;
 }
 
-static inline void
-gevel_spgist_stack_push(SpGistStack *s, Relation index,
-						BlockNumber *totalBlocks, ItemPointer ip, int level)
+/*
+ * A radix tree splits text between any two bytes, so a prefix or leaf value
+ * can start or end inside a multibyte character.  Such bytes are not valid
+ * text: show them as \xHH.
+ */
+static Datum
+gevel_spgist_valid_text(Datum value)
 {
-	BlockNumber blkno;
+	text	   *t = DatumGetTextPP(value);
+	const char *s = VARDATA_ANY(t);
+	int			len = VARSIZE_ANY_EXHDR(t);
+	int			encoding = GetDatabaseEncoding();
+	StringInfoData buf;
 
+	if (pg_verify_mbstr(encoding, s, len, true))
+		return value;
+
+	initStringInfo(&buf);
+	while (len > 0)
+	{
+		int			l = pg_encoding_verifymbchar(encoding, s, len);
+
+		if (l > 0)
+			appendBinaryStringInfo(&buf, s, l);
+		else
+		{
+			appendStringInfo(&buf, "\\x%02x", (unsigned char) *s);
+			l = 1;
+		}
+		s += l;
+		len -= l;
+	}
+	return PointerGetDatum(cstring_to_text_with_len(buf.data, buf.len));
+}
+
+static inline void
+gevel_spgist_stack_push(SpGistStack *s, ItemPointer ip, int level)
+{
 	if (!ItemPointerIsValid(ip))
-		return;
-
-	blkno = ItemPointerGetBlockNumber(ip);
-	if (!gevel_blkno_in_range(index, blkno, totalBlocks))
 		return;
 
 	if (s->len == s->cap)
@@ -329,25 +356,25 @@ gevel_spgist_print(PG_FUNCTION_ARGS, bool textarg)
 	Oid				leafType;
 	TupleDesc		tupdesc;
 	Tuplestorestate *tupstore;
-	BufferAccessStrategy strategy;
-	BlockNumber		totalBlocks;
+	GevelSavedUser	saved;
 	gevel_sset_hash *visited;
 	SpGistStack		stack;
 	bool			chain_seen[MaxOffsetNumber + 1];
 	Datum		   *dvalues;
 	bool		   *nulls;
-	Datum		   *leafDatums = NULL;
-	bool		   *leafNulls = NULL;
 	MemoryContext	tmpctx;
 	MemoryContext	oldcontext;
 	PGAlignedBlock	pageCopy;
+	Page			p = (Page) pageCopy.data;
 	ItemPointerData ipd;
 	int				k;
 
+	gevel_switch_to_owner(index, &saved);
 	initSpGistState(&state, index);
 	prefixType = gevel_spgist_resolve_type(index, &state.attPrefixType);
 	labelType = gevel_spgist_resolve_type(index, &state.attLabelType);
 	leafType = gevel_spgist_resolve_type(index, &state.attLeafType);
+	gevel_restore_user(&saved);
 	idx_natts = index->rd_att->natts;
 	natts = 8 + (idx_natts > 1 ? idx_natts - 1 : 0);
 
@@ -374,15 +401,12 @@ gevel_spgist_print(PG_FUNCTION_ARGS, bool textarg)
 	MemoryContextSwitchTo(oldcontext);
 
 	tupstore = gevel_init_materialized_srf(rsinfo, tupdesc);
-
-	totalBlocks = RelationGetNumberOfBlocks(index);
-	if (totalBlocks <= SPGIST_ROOT_BLKNO)
+	if (tupstore == NULL)
 	{
 		gevel_index_close(index);
 		return (Datum) 0;
 	}
 
-	strategy = GetAccessStrategy(BAS_BULKREAD);
 	visited = gevel_sset_create(CurrentMemoryContext, 64, NULL);
 	tmpctx = AllocSetContextCreate(CurrentMemoryContext,
 								   "spgist_print_per_tuple",
@@ -392,19 +416,11 @@ gevel_spgist_print(PG_FUNCTION_ARGS, bool textarg)
 	stack.elems = (SpGistStackElem *) palloc(sizeof(SpGistStackElem) * stack.cap);
 	dvalues = (Datum *) palloc0(natts * sizeof(Datum));
 	nulls = (bool *) palloc(natts * sizeof(bool));
-	if (idx_natts > 1)
-	{
-		leafDatums = (Datum *) palloc(idx_natts * sizeof(Datum));
-		leafNulls = (bool *) palloc(idx_natts * sizeof(bool));
-	}
 
-	if (totalBlocks > SPGIST_NULL_BLKNO)
-	{
-		ItemPointerSet(&ipd, SPGIST_NULL_BLKNO, FirstOffsetNumber);
-		gevel_spgist_stack_push(&stack, index, &totalBlocks, &ipd, 1);
-	}
+	ItemPointerSet(&ipd, SPGIST_NULL_BLKNO, FirstOffsetNumber);
+	gevel_spgist_stack_push(&stack, &ipd, 1);
 	ItemPointerSet(&ipd, SPGIST_ROOT_BLKNO, FirstOffsetNumber);
-	gevel_spgist_stack_push(&stack, index, &totalBlocks, &ipd, 1);
+	gevel_spgist_stack_push(&stack, &ipd, 1);
 
 	while (stack.len > 0)
 	{
@@ -413,28 +429,16 @@ gevel_spgist_print(PG_FUNCTION_ARGS, bool textarg)
 		int				level = cur.level;
 		BlockNumber		blkno = ItemPointerGetBlockNumber(&cur_iptr);
 		OffsetNumber	offset = ItemPointerGetOffsetNumber(&cur_iptr);
-		Buffer			buffer;
-		Page			page;
-		Page			p;
 		OffsetNumber	maxoff;
 
 		CHECK_FOR_INTERRUPTS();
 
-		buffer = gevel_read_lock_buffer(index, blkno, strategy);
-		page = BufferGetPage(buffer);
-
-		if (PageIsNew(page) || SpGistPageIsDeleted(page) ||
-			offset < FirstOffsetNumber || offset > PageGetMaxOffsetNumber(page))
-		{
-			UnlockReleaseBuffer(buffer);
-			continue;
-		}
-
-		memcpy(pageCopy.data, page, BLCKSZ);
-		UnlockReleaseBuffer(buffer);
-
-		p = (Page) pageCopy.data;
+		/* No ring buffer: the walk comes back to a page for each tuple or chain on it */
+		gevel_read_page(index, blkno, sizeof(SpGistPageOpaqueData), NULL, p);
+		gevel_check_items(index, blkno, p);
 		maxoff = PageGetMaxOffsetNumber(p);
+		if (offset > maxoff && !(SpGistBlockIsRoot(blkno) && SpGistPageIsLeaf(p)))
+			gevel_report_corruption(index, blkno, "no tuple for a link");
 
 		if (SpGistPageIsLeaf(p))
 		{
@@ -447,83 +451,55 @@ gevel_spgist_print(PG_FUNCTION_ARGS, bool textarg)
 			while (cur_off >= FirstOffsetNumber && cur_off <= maxoff &&
 				   !chain_seen[cur_off])
 			{
-				ItemId			iid;
+				ItemId			iid = PageGetItemId(p, cur_off);
+				SpGistDeadTuple dt = (SpGistDeadTuple) PageGetItem(p, iid);
 				OffsetNumber	next_off = InvalidOffsetNumber;
 
 				chain_seen[cur_off] = true;
 
-				iid = PageGetItemId(p, cur_off);
-				if (ItemIdIsValid(iid) && ItemIdHasStorage(iid))
+				if (dt->tupstate == SPGIST_REDIRECT)
 				{
-					SpGistDeadTuple dt = (SpGistDeadTuple) PageGetItem(p, iid);
+					if (!gevel_spgist_slot_mark(visited, blkno, cur_off, PageGetLSN(p)))
+						gevel_spgist_stack_push(&stack, &dt->pointer, level);
+				}
+				else if (dt->tupstate == SPGIST_LIVE)
+				{
+					SpGistLeafTuple leafTuple = (SpGistLeafTuple) dt;
+					ItemPointerData tup_tid;
+					MemoryContext	tupctx;
 
-					if (dt->tupstate == SPGIST_REDIRECT)
-					{
-						if (!gevel_spgist_slot_mark(visited, blkno, cur_off, PageGetLSN(p)))
-							gevel_spgist_stack_push(&stack, index, &totalBlocks, &dt->pointer, level);
-					}
-					else if (dt->tupstate == SPGIST_LIVE)
-					{
-						SpGistLeafTuple leafTuple = (SpGistLeafTuple) dt;
-						ItemPointerData tup_tid;
-						MemoryContext	tupctx;
-						bool			storesNulls = SpGistPageStoresNulls(p);
+					MemoryContextReset(tmpctx);
+					tupctx = MemoryContextSwitchTo(tmpctx);
 
-						MemoryContextReset(tmpctx);
-						tupctx = MemoryContextSwitchTo(tmpctx);
+					memset(nulls, true, natts * sizeof(bool));
+					ItemPointerSet(&tup_tid, blkno, cur_off);
+					dvalues[0] = PointerGetDatum(&tup_tid);
+					nulls[0] = false;
+					dvalues[3] = Int32GetDatum(level);
+					nulls[3] = false;
 
-						memset(nulls, true, natts * sizeof(bool));
-						ItemPointerSet(&tup_tid, blkno, cur_off);
-						dvalues[0] = PointerGetDatum(&tup_tid);
-						nulls[0] = false;
-						dvalues[3] = Int32GetDatum(level);
-						nulls[3] = false;
+					/* The key and any included columns; a NULL key alone is not stored */
+					if (!(idx_natts == 1 && SpGistPageStoresNulls(p)) &&
+						!gevel_deform(state.leafTupDesc, idx_natts, SGLTDATAPTR(leafTuple),
+									  (char *) dt + ItemIdGetLength(iid),
+									  SGLT_GET_HASNULLMASK(leafTuple)
+									  ? (uint8 *) dt + sizeof(SpGistLeafTupleData) : NULL,
+									  dvalues + 7, nulls + 7))
+						gevel_report_corruption(index, blkno, "corrupted tuple");
+					if (leafType == TEXTOID && !nulls[7])
+						dvalues[7] = gevel_spgist_valid_text(dvalues[7]);
 
-						if (idx_natts > 1)
-						{
-							spgDeformLeafTuple(leafTuple, state.leafTupDesc,
-											   leafDatums, leafNulls,
-											   storesNulls);
-							if (!storesNulls && state.attLeafType.type != VOIDOID &&
-								!leafNulls[0])
-							{
-								dvalues[7] = gevel_copy_datum(leafDatums[0],
-															  state.attLeafType.attbyval,
-															  state.attLeafType.attlen);
-								nulls[7] = false;
-							}
+					MemoryContextSwitchTo(tupctx);
+					tuplestore_putvalues(tupstore, tupdesc, dvalues, nulls);
 
-							for (k = 1; k < idx_natts; k++)
-							{
-								if (!leafNulls[k])
-								{
-									Form_pg_attribute att = INDEX_GET_ATTR(index, k);
-
-									dvalues[7 + k] = gevel_copy_datum(leafDatums[k],
-																	  att->attbyval,
-																	  att->attlen);
-									nulls[7 + k] = false;
-								}
-							}
-						}
-						else if (!storesNulls && state.attLeafType.type != VOIDOID)
-						{
-							dvalues[7] = gevel_copy_datum(SGLTDATUM(leafTuple, &state),
-														  state.attLeafType.attbyval,
-														  state.attLeafType.attlen);
-							nulls[7] = false;
-						}
-
-						MemoryContextSwitchTo(tupctx);
-						tuplestore_putvalues(tupstore, tupdesc, dvalues, nulls);
-
-						if (!is_root_leaf)
-							next_off = SGLT_GET_NEXTOFFSET(leafTuple);
-					}
+					if (!is_root_leaf)
+						next_off = SGLT_GET_NEXTOFFSET(leafTuple);
 				}
 
 				cur_off = is_root_leaf ? OffsetNumberNext(cur_off) : next_off;
 			}
+			if (!is_root_leaf && cur_off != InvalidOffsetNumber)
+				gevel_report_corruption(index, blkno, "corrupted tuple chain");
 		}
 		else
 		{
@@ -531,6 +507,7 @@ gevel_spgist_print(PG_FUNCTION_ARGS, bool textarg)
 			SpGistDeadTuple dt;
 			SpGistInnerTuple innerTuple;
 			SpGistNodeTuple node;
+			char		   *tupend;
 			int				i;
 			ItemPointerData children_buf[64];
 			ItemPointerData *children;
@@ -540,19 +517,20 @@ gevel_spgist_print(PG_FUNCTION_ARGS, bool textarg)
 				continue;
 
 			iid = PageGetItemId(p, offset);
-			if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
-				continue;
-
 			dt = (SpGistDeadTuple) PageGetItem(p, iid);
 			if (dt->tupstate == SPGIST_REDIRECT)
 			{
-				gevel_spgist_stack_push(&stack, index, &totalBlocks, &dt->pointer, level);
+				gevel_spgist_stack_push(&stack, &dt->pointer, level);
 				continue;
 			}
 			if (dt->tupstate != SPGIST_LIVE)
 				continue;
 
 			innerTuple = (SpGistInnerTuple) dt;
+			tupend = (char *) dt + ItemIdGetLength(iid);
+			if (innerTuple->prefixSize > 0 &&
+				gevel_value_size(SGITDATAPTR(innerTuple), tupend, state.attPrefixType.attlen) == 0)
+				gevel_report_corruption(index, blkno, "corrupted tuple");
 			children = (innerTuple->nNodes > (int) lengthof(children_buf))
 						   ? (ItemPointerData *) palloc(sizeof(ItemPointerData) * innerTuple->nNodes)
 						   : children_buf;
@@ -563,6 +541,9 @@ gevel_spgist_print(PG_FUNCTION_ARGS, bool textarg)
 				ItemPointerData ptr_tid;
 				MemoryContext	tupctx;
 
+				if ((char *) node + sizeof(IndexTupleData) > tupend ||
+					(char *) node + IndexTupleSize(node) > tupend)
+					gevel_report_corruption(index, blkno, "corrupted tuple");
 				if (!ItemPointerIsValid(&node->t_tid))
 					continue;
 
@@ -586,20 +567,20 @@ gevel_spgist_print(PG_FUNCTION_ARGS, bool textarg)
 
 				if (innerTuple->prefixSize > 0)
 				{
-					dvalues[5] = gevel_copy_datum(SGITDATUM(innerTuple, &state),
-												  state.attPrefixType.attbyval,
-												  state.attPrefixType.attlen);
+					dvalues[5] = SGITDATUM(innerTuple, &state);
+					if (prefixType == TEXTOID)
+						dvalues[5] = gevel_spgist_valid_text(dvalues[5]);
 					nulls[5] = false;
 				}
 
-				if (!innerTuple->allTheSame &&
-					OidIsValid(state.attLabelType.type) &&
+				if (OidIsValid(state.attLabelType.type) &&
 					state.attLabelType.type != VOIDOID &&
 					!IndexTupleHasNulls(node))
 				{
-					dvalues[6] = gevel_copy_datum(SGNTDATUM(node, &state),
-												  state.attLabelType.attbyval,
-												  state.attLabelType.attlen);
+					if (gevel_value_size(SGNTDATAPTR(node), (char *) node + IndexTupleSize(node),
+										 state.attLabelType.attlen) == 0)
+						gevel_report_corruption(index, blkno, "corrupted tuple");
+					dvalues[6] = SGNTDATUM(node, &state);
 					nulls[6] = false;
 				}
 
@@ -610,24 +591,18 @@ gevel_spgist_print(PG_FUNCTION_ARGS, bool textarg)
 			}
 
 			for (k = nchildren - 1; k >= 0; k--)
-				gevel_spgist_stack_push(&stack, index, &totalBlocks, &children[k], level + 1);
+				gevel_spgist_stack_push(&stack, &children[k], level + 1);
 
 			if (children != children_buf)
 				pfree(children);
 		}
 	}
 
-	if (leafDatums)
-	{
-		pfree(leafDatums);
-		pfree(leafNulls);
-	}
 	pfree(stack.elems);
 	pfree(dvalues);
 	pfree(nulls);
 	MemoryContextDelete(tmpctx);
 	gevel_sset_destroy(visited);
-	FreeAccessStrategy(strategy);
 	gevel_index_close(index);
 	return (Datum) 0;
 }

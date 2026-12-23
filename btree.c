@@ -10,33 +10,17 @@
 
 #define BTREE_USABLE_PAGESIZE (BLCKSZ - SizeOfPageHeaderData - MAXALIGN(sizeof(BTPageOpaqueData)))
 
-static Buffer
-gevel_btree_getbuf(Relation rel, BlockNumber blkno, BufferAccessStrategy strategy)
-{
-	Buffer		buf = gevel_read_lock_buffer(rel, blkno, strategy);
-
-	_bt_checkpage(rel, buf);
-	return buf;
-}
-
 static BlockNumber
-gevel_btree_get_root_blkno(Relation index, BlockNumber *totalBlocks)
+gevel_btree_get_root_blkno(Relation index)
 {
-	Buffer		rootbuf;
+	Buffer		rootbuf = _bt_gettrueroot(index);
 	BlockNumber rootBlk = P_NONE;
 
-	if (*totalBlocks == 0)
-		return P_NONE;
-
-	rootbuf = _bt_gettrueroot(index);
 	if (BufferIsValid(rootbuf))
 	{
 		rootBlk = BufferGetBlockNumber(rootbuf);
 		UnlockReleaseBuffer(rootbuf);
 	}
-
-	if (rootBlk == P_NONE || !gevel_blkno_in_range(index, rootBlk, totalBlocks))
-		return P_NONE;
 
 	return rootBlk;
 }
@@ -50,32 +34,17 @@ gevel_btree_get_root_blkno(Relation index, BlockNumber *totalBlocks)
  * the parent's high key for the last child; NULL means rightmost).  When the
  * child's high key no longer matches, it split, and the walk moves right like
  * a scan does (the invariant amcheck's bt_child_highkey_check checks).  It
- * also moves right through deleted and half-dead pages.
+ * also moves right through deleted and half-dead pages.  If those were the
+ * parent's last child, this leads to a page beyond the bound, which is left
+ * for its own parent.
  */
 typedef struct GevelBtStackElem
 {
 	BlockNumber blk;
 	int			level;
 	IndexTuple	bound;
+	bool		via_right;		/* not marked visited yet */
 } GevelBtStackElem;
-
-/* The tuple behind iid, or NULL if unused or extending past the page */
-static IndexTuple
-gevel_btree_page_item(Page page, ItemId iid)
-{
-	IndexTuple	itup;
-
-	if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid) ||
-		ItemIdGetLength(iid) < sizeof(IndexTupleData) ||
-		ItemIdGetOffset(iid) + ItemIdGetLength(iid) > BLCKSZ)
-		return NULL;
-
-	itup = (IndexTuple) PageGetItem(page, iid);
-	if (IndexTupleSize(itup) < sizeof(IndexTupleData) ||
-		IndexTupleSize(itup) > ItemIdGetLength(iid))
-		return NULL;
-	return itup;
-}
 
 typedef struct GevelBtStack
 {
@@ -106,20 +75,11 @@ gevel_btree_pivot_identical(bool heapkeyspace, IndexTuple itup1, IndexTuple itup
 				  IndexTupleSize(itup1) - offsetof(IndexTupleData, t_info)) == 0;
 }
 
-/*
- * Push blk unless it is out of range or already visited.  On success the
- * element takes ownership of bound; otherwise the caller still owns it.
- */
-static bool
-gevel_btree_stack_push(GevelBtStack *s, gevel_visited_hash *visited, Relation rel,
-					   BlockNumber *totalBlocks, BlockNumber blk, int level,
-					   IndexTuple bound)
+/* The element takes ownership of bound */
+static void
+gevel_btree_stack_push(GevelBtStack *s, BlockNumber blk, int level,
+					   IndexTuple bound, bool via_right)
 {
-	if (blk == P_NONE ||
-		!gevel_blkno_in_range(rel, blk, totalBlocks) ||
-		gevel_visited_mark(visited, blk))
-		return false;
-
 	if (s->len == s->cap)
 	{
 		s->cap *= 2;
@@ -129,30 +89,49 @@ gevel_btree_stack_push(GevelBtStack *s, gevel_visited_hash *visited, Relation re
 	s->elems[s->len].blk = blk;
 	s->elems[s->len].level = level;
 	s->elems[s->len].bound = bound;
+	s->elems[s->len].via_right = via_right;
 	s->len++;
-	return true;
 }
 
-static bool
-gevel_btree_must_move_right(Page page, BTPageOpaque opaque, IndexTuple bound,
-							bool heapkeyspace)
+/*
+ * Where the key range of a page ends: <0 before bound, so that the walk must
+ * move right, 0 at bound, >0 beyond it.
+ */
+static int
+gevel_btree_compare_bound(Relation index, BlockNumber blkno, Page page,
+						  BTPageOpaque opaque, IndexTuple bound, bool heapkeyspace)
 {
 	IndexTuple	hikey;
+	Datum		values[INDEX_MAX_KEYS];
+	bool		isnull[INDEX_MAX_KEYS];
+	BTScanInsert key;
+	int			cmp;
 
 	if (P_RIGHTMOST(opaque))
-		return false;
+		return bound == NULL ? 0 : 1;
 	if (P_IGNORE(opaque) || bound == NULL || PageGetMaxOffsetNumber(page) < P_HIKEY)
-		return true;
+		return -1;
 
-	hikey = gevel_btree_page_item(page, PageGetItemId(page, P_HIKEY));
-	return hikey == NULL || !gevel_btree_pivot_identical(heapkeyspace, hikey, bound);
+	hikey = (IndexTuple) PageGetItem(page, PageGetItemId(page, P_HIKEY));
+	if (gevel_btree_pivot_identical(heapkeyspace, hikey, bound))
+		return 0;
+
+	/* _bt_compare() must not see damaged tuples, see gevel_deform() */
+	if (!_bt_check_natts(index, heapkeyspace, page, P_HIKEY))
+		gevel_report_corruption(index, blkno, "corrupted tuple");
+	gevel_deform_index_tuple(index, blkno, hikey, BTreeTupleGetNAtts(hikey, index), values, isnull);
+	gevel_deform_index_tuple(index, blkno, bound, BTreeTupleGetNAtts(bound, index), values, isnull);
+	key = _bt_mkscankey(index, bound);
+	cmp = _bt_compare(index, key, page, P_HIKEY);
+	pfree(key);
+	/* With heap TIDs in the keys, 0 means that bound is truncated: it sorts before the high key */
+	return (cmp > 0 || (cmp == 0 && !heapkeyspace)) ? -1 : 1;
 }
 
 /* Push the children of internal page "page", leftmost on top */
 static void
-gevel_btree_push_children(GevelBtStack *s, gevel_visited_hash *visited, Relation index,
-						  BlockNumber *totalBlocks, Page page, BTPageOpaque opaque,
-						  int child_level)
+gevel_btree_push_children(GevelBtStack *s, gevel_visited_hash *visited,
+						  Page page, BTPageOpaque opaque, int child_level)
 {
 	OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
 	OffsetNumber off;
@@ -169,10 +148,8 @@ gevel_btree_push_children(GevelBtStack *s, gevel_visited_hash *visited, Relation
 
 	for (off = P_FIRSTDATAKEY(opaque); off <= maxoff; off = OffsetNumberNext(off))
 	{
-		IndexTuple	itup = gevel_btree_page_item(page, PageGetItemId(page, off));
+		IndexTuple	itup = (IndexTuple) PageGetItem(page, PageGetItemId(page, off));
 
-		if (itup == NULL)
-			continue;
 		/* This pivot bounds the previous child */
 		if (n > 0)
 			bounds[n - 1] = CopyIndexTuple(itup);
@@ -182,18 +159,14 @@ gevel_btree_push_children(GevelBtStack *s, gevel_visited_hash *visited, Relation
 	}
 
 	/* The last child is bounded by this page's high key */
-	if (n > 0 && !P_RIGHTMOST(opaque) && maxoff >= P_HIKEY)
-	{
-		IndexTuple	hikey = gevel_btree_page_item(page, PageGetItemId(page, P_HIKEY));
-
-		if (hikey != NULL)
-			bounds[n - 1] = CopyIndexTuple(hikey);
-	}
+	if (!P_RIGHTMOST(opaque))
+		bounds[n - 1] = CopyIndexTuple((IndexTuple) PageGetItem(page, PageGetItemId(page, P_HIKEY)));
 
 	for (k = n - 1; k >= 0; k--)
 	{
-		if (!gevel_btree_stack_push(s, visited, index, totalBlocks, blks[k],
-									child_level, bounds[k]) && bounds[k] != NULL)
+		if (!gevel_visited_mark(visited, blks[k]))
+			gevel_btree_stack_push(s, blks[k], child_level, bounds[k], false);
+		else if (bounds[k] != NULL)
 			pfree(bounds[k]);
 	}
 
@@ -206,7 +179,6 @@ static void
 gevel_btree_traverse(Relation index, int root_level, int maxdepth,
 					 GevelBtVisitFn visit, void *arg)
 {
-	BlockNumber totalBlocks = RelationGetNumberOfBlocks(index);
 	BlockNumber rootBlk;
 	bool		heapkeyspace;
 	bool		allequalimage;
@@ -216,53 +188,63 @@ gevel_btree_traverse(Relation index, int root_level, int maxdepth,
 	PGAlignedBlock pageCopy;
 	Page		p = (Page) pageCopy.data;
 
-	rootBlk = gevel_btree_get_root_blkno(index, &totalBlocks);
+	rootBlk = gevel_btree_get_root_blkno(index);
 	if (rootBlk == P_NONE)
 		return;
 
 	_bt_metaversion(index, &heapkeyspace, &allequalimage);
 	strategy = GetAccessStrategy(BAS_BULKREAD);
-	visited = gevel_visited_init(Min(totalBlocks, 1024));
+	visited = gevel_visited_init(1024);
 	stack.len = 0;
 	stack.cap = 64;
 	stack.elems = (GevelBtStackElem *) palloc(sizeof(GevelBtStackElem) * stack.cap);
 
-	gevel_btree_stack_push(&stack, visited, index, &totalBlocks, rootBlk, root_level, NULL);
+	gevel_visited_mark(visited, rootBlk);
+	gevel_btree_stack_push(&stack, rootBlk, root_level, NULL, false);
 
 	while (stack.len > 0)
 	{
 		GevelBtStackElem cur = stack.elems[--stack.len];
-		Buffer		buffer;
 		BTPageOpaque opaque;
 		bool		ignore;
+		int			cmp;
 
 		CHECK_FOR_INTERRUPTS();
 
-		buffer = gevel_btree_getbuf(index, cur.blk, strategy);
-		memcpy(p, BufferGetPage(buffer), BLCKSZ);
-		_bt_relbuf(index, buffer);
-
+		gevel_read_page(index, cur.blk, sizeof(BTPageOpaqueData), strategy, p);
 		opaque = (BTPageOpaque) PageGetSpecialPointer(p);
+		if (P_ISMETA(opaque))
+			gevel_report_corruption(index, cur.blk, "a misplaced metapage");
 		ignore = P_IGNORE(opaque);
+		if (!ignore)
+			gevel_check_items(index, cur.blk, p);
+
+		cmp = gevel_btree_compare_bound(index, cur.blk, p, opaque, cur.bound, heapkeyspace);
+		if (cur.via_right && (cmp > 0 || gevel_visited_mark(visited, cur.blk)))
+		{
+			if (cur.bound != NULL)
+				pfree(cur.bound);
+			continue;
+		}
 
 		if (!ignore)
 			visit(arg, cur.blk, cur.level, p);
 
 		/* Right sibling first, so it is visited after this page's subtree */
-		if (gevel_btree_must_move_right(p, opaque, cur.bound, heapkeyspace) &&
-			gevel_btree_stack_push(&stack, visited, index, &totalBlocks,
-								   opaque->btpo_next, cur.level, cur.bound))
+		if (cmp < 0)
+		{
 			ereport(DEBUG1,
 					(errmsg_internal("gevel: moving right from block %u to block %u of index \"%s\"",
 									 cur.blk, opaque->btpo_next,
 									 RelationGetRelationName(index))));
+			gevel_btree_stack_push(&stack, opaque->btpo_next, cur.level, cur.bound, true);
+		}
 		else if (cur.bound != NULL)
 			pfree(cur.bound);
 
 		if (!ignore && !P_ISLEAF(opaque) &&
 			(maxdepth < 0 || cur.level - root_level < maxdepth))
-			gevel_btree_push_children(&stack, visited, index, &totalBlocks,
-									  p, opaque, cur.level + 1);
+			gevel_btree_push_children(&stack, visited, p, opaque, cur.level + 1);
 	}
 
 	pfree(stack.elems);
@@ -309,9 +291,6 @@ gevel_btree_walk_visit(void *arg, BlockNumber blk, int level, Page page)
 	for (i = P_FIRSTDATAKEY(opaque); i <= maxoff; i = OffsetNumberNext(i))
 	{
 		ItemId		iid = PageGetItemId(page, i);
-
-		if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
-			continue;
 
 		numTuples++;
 		if (stat_out != NULL)
@@ -426,10 +405,11 @@ gevel_btree_print_visit(void *arg, BlockNumber blk, int level, Page p)
 		int				pidx;
 		MemoryContext	oldcontext;
 
-		if (!ItemIdIsValid(iid) || !ItemIdHasStorage(iid))
-			continue;
-
 		ituple = (IndexTuple) PageGetItem(p, iid);
+		if (BTreeTupleIsPosting(ituple) &&
+			(Size) BTreeTupleGetPostingOffset(ituple) +
+			BTreeTupleGetNPosting(ituple) * sizeof(ItemPointerData) > IndexTupleSize(ituple))
+			gevel_report_corruption(ctx->index, blk, "corrupted posting list");
 		if (!isLeaf)
 			downlink = BTreeTupleGetDownLink(ituple);
 
@@ -445,8 +425,8 @@ gevel_btree_print_visit(void *arg, BlockNumber blk, int level, Page p)
 			tup_natts = 0;
 		else
 			tup_natts = BTreeTupleGetNAtts(ituple, ctx->index);
-		gevel_extract_index_attrs(ctx->index, ctx->tupdesc, ituple, tup_natts,
-								  false, ctx->dvalues + 2, ctx->nulls + 2);
+		gevel_extract_index_attrs(ctx->index, ctx->tupdesc, blk, ituple, tup_natts,
+								  ctx->dvalues + 2, ctx->nulls + 2);
 		MemoryContextSwitchTo(oldcontext);
 
 		npost = (isLeaf && BTreeTupleIsPosting(ituple))

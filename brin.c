@@ -35,6 +35,17 @@ typedef struct BrinPageStat
 	uint64	usedSpace;
 } BrinPageStat;
 
+static BrinRevmap *
+gevel_brin_revmap_init(Relation index, BlockNumber *pagesPerRange)
+{
+	BrinRevmap *revmap = GEVEL_BRIN_REVMAP_INIT(index, pagesPerRange);
+
+	/* The loops over the ranges would never end */
+	if (*pagesPerRange == 0)
+		gevel_report_corruption(index, BRIN_METAPAGE_BLKNO, "corrupted page");
+	return revmap;
+}
+
 static void
 gevel_brin_compute_stat(Relation heapRel, Relation index, BrinPageStat *st)
 {
@@ -52,7 +63,7 @@ gevel_brin_compute_stat(Relation heapRel, Relation index, BrinPageStat *st)
 	if (indexNumBlocks == 0)
 		return;
 
-	revmap = GEVEL_BRIN_REVMAP_INIT(index, &pagesPerRange);
+	revmap = gevel_brin_revmap_init(index, &pagesPerRange);
 	strategy = GetAccessStrategy(BAS_BULKREAD);
 
 	for (blkno = 1; blkno < indexNumBlocks; blkno++)
@@ -179,6 +190,38 @@ brin_stat_record(PG_FUNCTION_ARGS)
 									gevel_brin_emit_stat_record);
 }
 
+/* brin_deform_tuple() trusts a tuple, so make sure that its values end inside it */
+static void
+gevel_brin_check_tuple(Relation index, Buffer buf, BrinDesc *bdesc, BrinTuple *tup, Size size)
+{
+	char	   *tp = (char *) tup + BrinTupleDataOffset(tup);
+	char	   *end = Min((char *) tup + size, (char *) BufferGetPage(buf) + BLCKSZ);
+	Size		off = 0;
+	int			col;
+	int			j;
+
+	for (col = 0; col < bdesc->bd_tupdesc->natts; col++)
+	{
+		/* No values are stored for a column that is all NULL */
+		if (BrinTupleHasNulls(tup) && !att_isnull(col, (uint8 *) tup + SizeOfBrinTuple))
+			continue;
+		for (j = 0; j < bdesc->bd_info[col]->oi_nstored; j++)
+		{
+			TypeCacheEntry *type = bdesc->bd_info[col]->oi_typcache[j];
+			Size		len = 0;
+
+			if (tp + off < end)
+			{
+				off = att_align_pointer(off, type->typalign, type->typlen, tp + off);
+				len = gevel_value_size(tp + off, end, type->typlen);
+			}
+			if (len == 0)
+				gevel_report_corruption(index, BufferGetBlockNumber(buf), "corrupted tuple");
+			off += len;
+		}
+	}
+}
+
 /*
  * Format already-deformed BRIN column summary values into buf using pre-cached outfuncs.
  */
@@ -186,6 +229,8 @@ static void
 gevel_brin_format_values(StringInfo buf, BrinDesc *bdesc, FmgrInfo *outfuncs,
 						 BrinMemTuple *dtup)
 {
+	/* Reset for each range: some output functions leave memory behind */
+	MemoryContext oldcontext = MemoryContextSwitchTo(dtup->bt_context);
 	int col;
 	int idx = 0;
 
@@ -210,13 +255,9 @@ gevel_brin_format_values(StringInfo buf, BrinDesc *bdesc, FmgrInfo *outfuncs,
 			appendStringInfoChar(buf, '[');
 			for (j = 0; j < opcinfo->oi_nstored; j++)
 			{
-				char *valstr;
-
 				if (j > 0)
 					appendStringInfoString(buf, ", ");
-				valstr = OutputFunctionCall(&outfuncs[idx++], bval->bv_values[j]);
-				appendStringInfoString(buf, valstr);
-				pfree(valstr);
+				appendStringInfoString(buf, OutputFunctionCall(&outfuncs[idx++], bval->bv_values[j]));
 			}
 			if (bval->bv_hasnulls)
 				appendStringInfoString(buf, "; has nulls");
@@ -224,6 +265,7 @@ gevel_brin_format_values(StringInfo buf, BrinDesc *bdesc, FmgrInfo *outfuncs,
 		}
 	}
 	appendStringInfoChar(buf, '}');
+	MemoryContextSwitchTo(oldcontext);
 }
 
 static void
@@ -251,7 +293,7 @@ gevel_brin_print_internal(Oid indexOid, ReturnSetInfo *rsinfo, StringInfo text_o
 		return;
 	}
 
-	revmap = GEVEL_BRIN_REVMAP_INIT(index, &pagesPerRange);
+	revmap = gevel_brin_revmap_init(index, &pagesPerRange);
 	bdesc = brin_build_desc(index);
 	dtup = brin_new_memtuple(bdesc);
 
@@ -303,7 +345,10 @@ gevel_brin_print_internal(Oid indexOid, ReturnSetInfo *rsinfo, StringInfo text_o
 			tup_blkno = BufferGetBlockNumber(buf);
 
 			if (!is_placeholder && !is_empty)
+			{
+				gevel_brin_check_tuple(index, buf, bdesc, tup, tupSize);
 				brin_deform_tuple(bdesc, tup, dtup);
+			}
 
 			/* Release buffer content lock before running type output functions or tuplestore I/O */
 			if (BufferIsValid(buf))
