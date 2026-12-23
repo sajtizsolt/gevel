@@ -237,7 +237,7 @@ CREATE INDEX idx_test_btree_multi ON test_btree_multi USING btree (id);
 SELECT btree_stat('idx_test_btree_multi');
 
 -- GIN pending list (fastupdate = on): pending pages must not be counted as entryInnerPages
-CREATE TABLE test_gin_pending (arr int[]);
+CREATE TABLE test_gin_pending (arr int[]) WITH (autovacuum_enabled = off);
 CREATE INDEX idx_test_gin_pending ON test_gin_pending USING gin (arr) WITH (fastupdate = on);
 INSERT INTO test_gin_pending SELECT ARRAY[i, i + 1] FROM generate_series(1, 50) AS i;
 SELECT gin_statpage('idx_test_gin_pending');
@@ -248,7 +248,8 @@ INSERT INTO test_spgist_redir SELECT point(i, i) FROM generate_series(1, 200) AS
 CREATE INDEX idx_test_spgist_redir ON test_spgist_redir USING spgist (p);
 DELETE FROM test_spgist_redir WHERE p[0] <= 100;
 VACUUM test_spgist_redir;
-SELECT count(*) >= 0 AS spgist_redir_ok FROM spgist_print('idx_test_spgist_redir')
+SELECT count(*) FILTER (WHERE tid_pointer IS NULL) = (SELECT count(*) FROM test_spgist_redir) AS spgist_redir_ok
+FROM spgist_print('idx_test_spgist_redir')
   AS t(tid tid, allthesame bool, node int, level int, tid_pointer tid, prefix point, label int, leaf point);
 
 -- SP-GiST inet index inspection
@@ -626,7 +627,99 @@ FROM brin_stat_record('idx_test_part_brin'::regclass)
 ORDER BY relid::text;
 
 -- ================================================================
--- 9. Teardown
+-- 9. Error messages, GiST inet keys, GIN pending list, deep walks
+-- ================================================================
+-- Dangling OID
+SELECT brin_stat(4000000000::oid::regclass);
+
+-- GiST inet_ops stores GistInetKey, not inet: keys must decode to the heap values
+CREATE TABLE test_gist_inet (ip inet);
+INSERT INTO test_gist_inet VALUES ('192.168.1.1'), ('10.0.0.1/8'), ('172.16.0.1'), ('::1'), ('2001:db8::5/64');
+CREATE INDEX idx_test_gist_inet ON test_gist_inet USING gist (ip inet_ops);
+SELECT level, valid, ip FROM gist_print('idx_test_gist_inet') AS t(level int, valid bool, ip inet)
+  ORDER BY ip;
+DROP TABLE test_gist_inet;
+-- An IPv6 row added to an IPv4-only tree must land in an IPv4 leaf (GiST penalty),
+-- making exactly one mixed-family subtree, whose key is NULL
+CREATE TABLE test_gist_inet_mix (ip inet);
+INSERT INTO test_gist_inet_mix SELECT ('10.' || (g / 256) % 256 || '.' || g % 256 || '.1')::inet FROM generate_series(1, 2000) g;
+CREATE INDEX idx_test_gist_inet_mix ON test_gist_inet_mix USING gist (ip inet_ops);
+INSERT INTO test_gist_inet_mix VALUES ('2001:db8::1');
+WITH p AS (SELECT * FROM gist_print('idx_test_gist_inet_mix') AS t(level int, valid bool, ip inet, tid tid, target_tid tid)),
+     pairs AS (SELECT i.ip AS key, l.ip AS leaf_ip, (i.target_tid::text::point)[0] AS child
+               FROM p i JOIN p l ON i.level = 1 AND l.level = 2
+                AND (l.tid::text::point)[0] = (i.target_tid::text::point)[0])
+SELECT (SELECT count(DISTINCT child) FROM pairs WHERE key IS NULL) = 1 AS one_null_key,
+       (SELECT count(DISTINCT family(leaf_ip)) FROM pairs WHERE key IS NULL) = 2 AS null_key_subtree_mixes_families,
+       (SELECT bool_and(leaf_ip <<= key) FROM pairs WHERE key IS NOT NULL) AS other_keys_contain_children,
+       (SELECT count(*) FROM pairs) = (SELECT count(*) FROM test_gist_inet_mix) AS all_leaves_reached;
+DROP TABLE test_gist_inet_mix;
+-- cidr: a /8 entry added among /32 entries widens its subtree's key to /8, although
+-- the addresses below still share more than 8 bits
+CREATE TABLE test_gist_cidr (c cidr);
+INSERT INTO test_gist_cidr SELECT ('10.0.' || (g / 256) % 256 || '.' || g % 256 || '/32')::cidr FROM generate_series(1, 2000) g;
+CREATE INDEX idx_test_gist_cidr ON test_gist_cidr USING gist (c inet_ops);
+INSERT INTO test_gist_cidr VALUES ('10.0.0.0/8');
+WITH p AS (SELECT * FROM gist_print('idx_test_gist_cidr') AS t(level int, valid bool, c cidr, tid tid, target_tid tid)),
+     pairs AS (SELECT i.c AS key, l.c AS leaf_c
+               FROM p i JOIN p l ON i.level = 1 AND l.level = 2
+                AND (l.tid::text::point)[0] = (i.target_tid::text::point)[0])
+SELECT bool_and(leaf_c <<= key) AS internal_keys_contain_children,
+       count(DISTINCT key) FILTER (WHERE masklen(key) = 8) = 1 AS one_key_widened_to_8,
+       (SELECT count(*) FROM p WHERE level = 2) = 2001 AS all_leaves_printed
+FROM pairs;
+DROP TABLE test_gist_cidr;
+
+-- gin_stat includes entries still in the pending list (fastupdate = on)
+CREATE TABLE test_gin_pend2 (a int[], b int[]) WITH (autovacuum_enabled = off);
+CREATE INDEX idx_test_gin_pend2 ON test_gin_pend2 USING gin (a, b)
+  WITH (fastupdate = on, gin_pending_list_limit = 4096);
+INSERT INTO test_gin_pend2 SELECT ARRAY[g % 7], ARRAY[g % 3] FROM generate_series(1, 300) g;
+VACUUM test_gin_pend2;                       -- first batch now lives in the entry tree
+INSERT INTO test_gin_pend2 SELECT ARRAY[g % 9], ARRAY[g % 4] FROM generate_series(1, 200) g;
+INSERT INTO test_gin_pend2 VALUES (NULL, '{}'), ('{}', ARRAY[NULL::int]), ('{}', NULL), (ARRAY[-1], ARRAY[-1]);
+SELECT pending_pages > 0 AS has_pending FROM gin_statpage_record('idx_test_gin_pend2');
+CREATE TEMP TABLE gin_pend_before AS
+  SELECT 0 AS col, v, nrow FROM gin_stat('idx_test_gin_pend2', 0) AS t(v int, nrow int)
+  UNION ALL
+  SELECT 1, v, nrow FROM gin_stat('idx_test_gin_pend2', 1) AS t(v int, nrow int);
+SELECT col, v, nrow FROM gin_pend_before ORDER BY col, v NULLS LAST, nrow;
+VACUUM test_gin_pend2;                       -- flush the pending list
+SELECT pending_pages = 0 AS flushed FROM gin_statpage_record('idx_test_gin_pend2');
+SELECT NOT EXISTS (
+         SELECT col, v, nrow FROM gin_pend_before
+         EXCEPT ALL
+         (SELECT 0, v, nrow FROM gin_stat('idx_test_gin_pend2', 0) AS t(v int, nrow int)
+          UNION ALL
+          SELECT 1, v, nrow FROM gin_stat('idx_test_gin_pend2', 1) AS t(v int, nrow int)))
+       AND (SELECT count(*) FROM gin_pend_before) =
+           (SELECT count(*) FROM gin_stat('idx_test_gin_pend2', 0) AS t(v int, nrow int))
+         + (SELECT count(*) FROM gin_stat('idx_test_gin_pend2', 1) AS t(v int, nrow int))
+       AS same_before_and_after_flush;
+DROP TABLE gin_pend_before, test_gin_pend2;
+
+-- Deep B-Tree: the shared walker reaches every page once, in DFS order
+CREATE TABLE test_btree_deep (k text);
+INSERT INTO test_btree_deep SELECT lpad(g::text, 400, 'x') FROM generate_series(1, 8000) g;
+CREATE INDEX idx_test_btree_deep ON test_btree_deep (k) WITH (deduplicate_items = off);
+WITH s AS (SELECT * FROM btree_stat_record('idx_test_btree_deep')),
+     lines AS (SELECT l FROM regexp_split_to_table(rtrim(btree_tree('idx_test_btree_deep'), E'\n'), E'\n') l),
+     blks AS (SELECT (regexp_match(l, 'blk: (\d+)'))[1]::int AS blk FROM lines),
+     pr AS (SELECT k, target_tid FROM btree_print('idx_test_btree_deep')
+              AS t(level int, valid bool, k text, tid tid, target_tid tid), s
+            WHERE level = s.levels)
+SELECT s.levels >= 3 AS deep,
+       s.pages = pg_relation_size('idx_test_btree_deep') / current_setting('block_size')::int - 1 AS stat_counts_every_page,
+       (SELECT count(*) FROM blks) = s.pages AS tree_lists_every_page,
+       (SELECT count(DISTINCT blk) FROM blks) = s.pages AS no_page_twice,
+       s.leaf_tuples = 8000 AS leaf_tuples_ok,
+       NOT EXISTS (SELECT k, ctid FROM test_btree_deep EXCEPT ALL SELECT * FROM pr)
+       AND NOT EXISTS (SELECT * FROM pr EXCEPT ALL SELECT k, ctid FROM test_btree_deep) AS print_matches_heap
+FROM s;
+DROP TABLE test_btree_deep;
+
+-- ================================================================
+-- 10. Teardown
 -- ================================================================
 DROP TABLE test_gist, test_gist_inc, test_btree, test_btree_inc, test_btree_multi, test_gin, test_gin_multi, test_gin_posting, test_gin_pending,
            test_gin_vac, test_spgist, test_spgist_text, test_spgist_poly, test_spgist_range, test_spgist_null, test_spgist_redir, test_brin, test_empty, test_part;

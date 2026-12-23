@@ -65,6 +65,8 @@ SELECT * FROM gist_print('my_gist_idx'::regclass) AS t(level int, valid bool, bo
 SELECT * FROM gist_print('my_gist_idx'::regclass) AS t(level int, valid bool, box box, tid tid, target_tid tid);
 ```
 
+For `inet_ops`, internal keys show the smallest network containing their subtree (`NULL` if it mixes IPv4 and IPv6).
+
 ### B-Tree
 ```sql
 SELECT btree_stat('my_btree_idx'::regclass);
@@ -82,6 +84,8 @@ SELECT * FROM gin_statpage_record('my_gin_idx'::regclass);
 SELECT * FROM gin_stat('my_gin_idx'::regclass) AS t(value text, nrow int);
 SELECT gin_count_estimate('my_gin_idx'::regclass, to_tsquery('english', 'query'));
 ```
+
+`gin_stat` includes entries still in the pending list (`fastupdate = on`).
 
 ### SP-GiST
 ```sql
