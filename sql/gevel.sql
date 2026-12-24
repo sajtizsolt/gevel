@@ -843,6 +843,33 @@ SELECT s.levels >= 3 AS deep,
 FROM s;
 DROP TABLE test_btree_deep;
 
+-- A damaged item count in a posting tree is an error, not a read past the page.  This
+-- changes the file of a temporary index, when it is no longer in the few local buffers.
+\c -
+SET temp_buffers = 100;
+SET ignore_checksum_failure = on;
+SET client_min_messages = error;
+CREATE TEMP TABLE test_gin_damage AS SELECT '{7}'::int[] AS a FROM generate_series(1, 40000);
+CREATE INDEX idx_test_gin_damage ON test_gin_damage USING gin (a);
+INSERT INTO test_gin_damage SELECT '{7}' FROM generate_series(1, 10);
+SELECT * FROM gin_stat('idx_test_gin_damage') AS t(val int, nrow int);
+CREATE TEMP TABLE test_filler AS SELECT repeat('x', 1000) FROM generate_series(1, 8000);
+DO $$
+DECLARE
+  path text := pg_relation_filepath('idx_test_gin_damage');
+  data bytea := pg_read_binary_file(path);
+  pageend int := 4 * 8192;   -- of the first leaf page: its item count and flags are last
+  lo oid;
+BEGIN
+  ASSERT get_byte(data, pageend - 2) = 131, 'not a compressed leaf page';
+  data := overlay(data PLACING '\xffff03' FROM pageend - 3 FOR 3);
+  lo := lo_from_bytea(0, data);
+  PERFORM lo_export(lo, path), lo_unlink(lo);
+END $$;
+SELECT * FROM gin_stat('idx_test_gin_damage') AS t(val int, nrow int);
+SELECT gin_statpage('idx_test_gin_damage');
+RESET client_min_messages;
+
 -- ================================================================
 -- 10. Teardown
 -- ================================================================

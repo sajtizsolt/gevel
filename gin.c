@@ -44,6 +44,10 @@ gevel_gin_data_leaf_count_items(Relation index, BlockNumber blkno, Page page)
 		}
 		return count;
 	}
+
+	/* The format before 9.4: an item count and an array of TIDs */
+	if (GinPageGetOpaque(page)->maxoff > GinDataPageMaxDataSize / sizeof(ItemPointerData))
+		gevel_report_corruption(index, blkno, "corrupted page");
 	return (uint64) GinPageGetOpaque(page)->maxoff;
 }
 
