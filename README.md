@@ -143,3 +143,7 @@ DROP SCHEMA gevel;
 ```bash
 sudo make uninstall
 ```
+
+## License
+
+The original *gevel* was written by Oleg Bartunov, Teodor Sigaev and Daria Lepikhova. Its development version, which this fork started from, is released under the GNU General Public License, version 2 (June 1991), and so is this fork: see [LICENSE](LICENSE). It has been modified since October 2021, as the git history shows.
